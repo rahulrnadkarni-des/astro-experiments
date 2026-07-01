@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Emission nebula — real-time volumetric shader</title>
+<style>
+  :root{
+    --ink:#e9e6df; --dim:#8a857c; --line:rgba(233,230,223,0.14);
+    --accent:#ff5f8d; /* Hα pink — the nebula's dominant recombination line */
+    --bg:#000; --mono:"SFMono-Regular",ui-monospace,"JetBrains Mono","Menlo",monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);overflow:hidden;color:var(--ink);
+    font-family:var(--mono);-webkit-font-smoothing:antialiased;}
+  #gl{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+  #gl.drag{cursor:grabbing}
+  .hud{position:fixed;pointer-events:none;z-index:10}
+  .tl{top:18px;left:20px;max-width:66vw}
+  .eyebrow{font-size:10px;letter-spacing:.34em;text-transform:uppercase;color:var(--dim)}
+  .title{font-size:15px;letter-spacing:.02em;margin-top:6px;font-weight:600}
+  .sub{font-size:10px;color:var(--dim);margin-top:5px;line-height:1.5;letter-spacing:.02em}
+  .panel{bottom:18px;left:20px;pointer-events:auto;border:1px solid var(--line);border-radius:10px;
+    padding:12px 13px 13px;background:rgba(8,8,9,0.42);backdrop-filter:blur(9px) saturate(1.1);
+    -webkit-backdrop-filter:blur(9px) saturate(1.1);min-width:214px}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:14px;margin:7px 0}
+  .lab{font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:var(--dim)}
+  .seg{display:flex;border:1px solid var(--line);border-radius:7px;overflow:hidden}
+  .seg button{appearance:none;border:0;background:transparent;color:var(--dim);font:inherit;
+    font-size:10px;letter-spacing:.1em;text-transform:uppercase;padding:5px 9px;cursor:pointer}
+  .seg button+button{border-left:1px solid var(--line)}
+  .seg button[aria-pressed="true"]{background:var(--accent);color:#0a0e14}
+  .err{position:fixed;inset:0;display:none;place-items:center;padding:8vw;text-align:center;
+    z-index:30;background:#000;color:var(--ink);font-family:var(--mono);font-size:13px}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div class="hud tl">
+  <div class="eyebrow">HII region · emission-absorption transfer</div>
+  <div class="title">Emission nebula</div>
+  <div class="sub">Line emission (Hα · [O III] · [S II]), not blackbody.<br>Drag to orbit · scroll to zoom.</div>
+</div>
+<div class="hud panel">
+  <div class="row">
+    <span class="lab">Quality</span>
+    <div class="seg" id="quality">
+      <button data-q="0">Low</button><button data-q="1" aria-pressed="true">Med</button><button data-q="2">High</button>
+    </div>
+  </div>
+  <div class="row">
+    <span class="lab">Palette</span>
+    <div class="seg" id="palette">
+      <button data-p="0" aria-pressed="true">Natural</button><button data-p="1">Hubble</button>
+    </div>
+  </div>
+</div>
+<div class="err" id="err">This needs WebGL with high-precision floats, which your browser/GPU didn't provide.</div>
+
+<script>
+"use strict";
+const canvas = document.getElementById("gl");
+const gl = canvas.getContext("webgl", {antialias:false, depth:false, stencil:false,
+  preserveDrawingBuffer:false, powerPreference:"high-performance"}) || canvas.getContext("experimental-webgl");
+function fail(){ document.getElementById("err").style.display="grid"; }
+if(!gl){ fail(); throw new Error("no webgl"); }
+
+const hp = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT);
+if(!hp || hp.precision < 23){ fail(); throw new Error("no highp"); }
+
+const derivExt = gl.getExtension("OES_standard_derivatives");
+
+const FRAG = `
+precision highp float;
+
+uniform vec2  uRes;
+uniform float uTime;
+uniform vec3  uCam, uRight, uUp, uFwd;
+uniform float uTan;
+uniform int   uMaxSteps;
+uniform int   uPalette;   // 0 = natural line color, 1 = Hubble SHO false-color
+
+// ---- Physical constants for THIS object (see notes in chat) ----
+// NEB_R, densities, extinction and exposure below are VISUALIZATION-SCALE
+// estimates, flagged as such -- a real nebula spans parsecs and does not map
+// to a normalized render volume. The line COLORS, by contrast, are fixed
+// atomic physics (real emission-line wavelengths).
+const float NEB_R  = 8.4;     // march bound (viz units); density fades to 0 by
+                              // ~NEB_R-2.6 so this sphere is never visible
+const int   HARD   = 600;     // compile-time loop ceiling (pitfalls.md #1)
+
+// ---------- hashing / value noise (3D -- a nebula is a true volume) ----------
+float h21(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
+float h31(vec3 p){ p=fract(p*0.3183099+0.1); p*=17.0; return fract(p.x*p.y*p.z*(p.x+p.y+p.z)); }
+float noise3(vec3 p){
+  vec3 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  float n000=h31(i+vec3(0.,0.,0.)), n100=h31(i+vec3(1.,0.,0.));
+  float n010=h31(i+vec3(0.,1.,0.)), n110=h31(i+vec3(1.,1.,0.));
+  float n001=h31(i+vec3(0.,0.,1.)), n101=h31(i+vec3(1.,0.,1.));
+  float n011=h31(i+vec3(0.,1.,1.)), n111=h31(i+vec3(1.,1.,1.));
+  return mix(mix(mix(n000,n100,f.x),mix(n010,n110,f.x),f.y),
+             mix(mix(n001,n101,f.x),mix(n011,n111,f.x),f.y), f.z);
+}
+float fbm3(vec3 p){ float s=0.0,a=0.5; for(int i=0;i<5;i++){ s+=a*noise3(p); p=p*2.02+11.3; a*=0.5; } return s; }
+
+// tanh(x/k)*k without tanh() (absent in GLSL ES 1.00) -- pitfalls.md #1/#7.
+float satTime(float x, float k){ float e=exp(-2.0*x/k); return k*(1.0-e)/(1.0+e); }
+
+// Blackbody ramp -- APPROXIMATION, used ONLY for the embedded hot stars,
+// which are genuinely thermal (~30,000-45,000 K O-stars). NOT used for the
+// gas: nebular gas emits discrete lines, not a Planck continuum.
+vec3 blackbodyApprox(float t){
+  t=clamp(t,0.0,1.6);
+  vec3 ember=vec3(0.95,0.30,0.07), amber=vec3(1.00,0.62,0.22),
+       white=vec3(1.00,0.95,0.82), blue=vec3(0.74,0.82,1.05);
+  vec3 c=mix(ember,amber,smoothstep(0.0,0.40,t));
+  c=mix(c,white,smoothstep(0.38,0.85,t));
+  c=mix(c,blue ,smoothstep(0.95,1.55,t));
+  return c;
+}
+
+// Emission-line colors: maximally saturated sRGB for each wavelength.
+// Hβ (486nm) dropped -- its cyan additively desaturates both the Hα red
+// and [O III] teal zones it straddles, producing muddy mixes. In a real
+// narrow-band image Hβ is a separate channel; in combined-light it just
+// dilutes. Keeping only the three spatially distinct dominant lines.
+const vec3 C_HA   = vec3(1.00, 0.04, 0.05);  // Hα  656.3 nm  -- pure saturated red
+const vec3 C_OIII = vec3(0.04, 0.95, 0.58);  // [O III] 500.7 nm -- vivid teal
+const vec3 C_SII  = vec3(0.94, 0.03, 0.04);  // [S II] 671.6 nm  -- deep red (≈Hα hue, slightly deeper)
+
+// Three embedded ionizing stars (hot young O/B). They both LIGHT the gas
+// (set the local ionization parameter) and appear as bright cores.
+const vec3 STAR0 = vec3( 0.4,  0.3,  0.1);
+const vec3 STAR1 = vec3( 2.0,  0.6, -0.9);
+const vec3 STAR2 = vec3(-1.7, -0.6,  1.1);
+
+// Large-scale cloud shape: overlapping lobes, steepened so real density
+// decays to ~0 WELL inside NEB_R (otherwise the march-bound sphere clips
+// nonzero gas and its silhouette shows up as a circular shell -- a real bug).
+// A low-frequency noise term breaks the radial symmetry so the outer contour
+// is ragged/filamentary rather than a ball, and a soft window near NEB_R is
+// insurance so the bounding sphere can never itself become a visible edge.
+float envelope(vec3 p){
+  float r = length(p);
+  float e = exp(-dot(p, p)*0.10);
+  vec3 a=p-vec3( 2.2, 0.6,-1.0); e += 0.85*exp(-dot(a,a)*0.15);
+  vec3 b=p-vec3(-2.0,-0.8, 1.2); e += 0.75*exp(-dot(b,b)*0.17);
+  vec3 c=p-vec3( 0.2, 1.6, 0.4); e += 0.55*exp(-dot(c,c)*0.19);
+  e *= 0.45 + 1.05*fbm3(p*0.34 + 5.0);              // ragged, non-spherical
+  e *= smoothstep(NEB_R, NEB_R-2.6, r);             // insurance window
+  return clamp(e, 0.0, 1.0);
+}
+
+// Density field. Returns gas density; writes dust (cold, absorbing, ~non-emitting).
+// Domain-warped fbm gives filaments; a slow BOUNDED sinusoidal advection
+// animates it without the unbounded-winding bug (pitfalls.md #7).
+float densAt(vec3 p, out float dust){
+  vec3 drift = 0.18*vec3(sin(uTime*0.05), sin(uTime*0.043+1.7), sin(uTime*0.037+3.1));
+  vec3 pw = p + drift;
+  vec3 warp = vec3(fbm3(pw*0.55+3.1), fbm3(pw*0.55+7.7), fbm3(pw*0.55+12.9));
+  vec3 q = pw + 0.9*(warp-0.5);
+  float env = envelope(p);
+  float base = fbm3(q*0.95);
+  float gas  = smoothstep(0.46, 0.92, base) * env;
+  float dv   = fbm3(q*0.62 + 40.0);
+  dust = smoothstep(0.56, 0.86, dv) * env;   // dark dust lanes
+  return gas;
+}
+
+// Local ionization parameter u in [0,1]: high near the hot stars, reduced in
+// dense self-shielded gas (recombination zone -> redder). Approximate model,
+// flagged as such -- captures the real Strömgren stratification qualitatively.
+float ionization(vec3 p, float gas){
+  float u = 0.0;
+  vec3 d;
+  d = p-STAR0; u += 1.6/(1.0+0.9*dot(d,d));
+  d = p-STAR1; u += 1.1/(1.0+0.9*dot(d,d));
+  d = p-STAR2; u += 1.0/(1.0+0.9*dot(d,d));
+  u = u/(1.0+u);                                   // soft-normalize to [0,1)
+  u *= (0.45 + 0.55*(1.0 - clamp(gas*1.6,0.0,1.0))); // self-shielding
+  return clamp(u, 0.0, 1.0);
+}
+
+// Map ionization -> emission color.
+// Each zone is now tightly bounded so at any given u only ONE line
+// dominates -- that's what produces vivid colors rather than grey averages.
+// Previous version had all four lines non-zero across overlapping ranges,
+// mixing teal+red+cyan+deep-red into a muddy neutral at midrange.
+vec3 emissionColor(float u){
+  // [O III]: high-ion core, near the ionizing stars
+  float iOIII = smoothstep(0.60, 0.88, u);
+  // Hα: recombination shell, cleanly separated from [O III] above and [S II] below
+  float iHa   = smoothstep(0.24, 0.48, u) * (1.0 - smoothstep(0.58, 0.78, u));
+  // [S II]: outer photodissociation front -- barely overlaps Hα
+  float iSII  = smoothstep(0.04, 0.22, u) * (1.0 - smoothstep(0.19, 0.34, u));
+
+  if(uPalette==1){
+    // Hubble SHO: [S II]->R, Hα->G, [O III]->B.
+    // The familiar gold/teal look comes from SII and Hα both bright in warm
+    // zones (R+G=yellow) vs pure [O III] teal near stars.
+    vec3 c = vec3(iSII*1.1, iHa*0.95, iOIII*1.05);
+    c += vec3(0.08, 0.06, 0.0)*iHa; // push Hα-green slightly toward gold
+    return c;
+  }
+  return iOIII*C_OIII + iHa*C_HA + iSII*C_SII;
+}
+
+// procedural starfield for the background (composited behind the cloud, so
+// dust lanes correctly extinct the stars behind them).
+vec3 background(vec3 dr){
+  dr=normalize(dr);
+  vec3 col=vec3(0.010,0.011,0.019);
+  for(int L=0;L<3;L++){
+    float sc=46.0+float(L)*70.0;
+    vec3 g=dr*sc, id=floor(g), f=fract(g)-0.5;
+    float rnd=h21(id.xy+id.z*19.7+float(L));
+    if(rnd>0.965){
+      float bb=smoothstep(0.16,0.0,length(f.xy));
+      col += vec3(0.9,0.92,1.0)*bb*bb*(rnd-0.965)*32.0;
+    }
+  }
+  return col;
+}
+
+void main(){
+  vec2 uv=(gl_FragCoord.xy*2.0-uRes)/uRes.y;
+  vec3 pos=uCam;
+  vec3 dir=normalize(uFwd + uv.x*uTan*uRight + uv.y*uTan*uUp);
+
+  // Ray vs bounding sphere -- only march inside the cloud, not empty space.
+  float bb = dot(pos,dir);
+  float cc = dot(pos,pos) - NEB_R*NEB_R;
+  float disc = bb*bb - cc;
+
+  vec3 acc = vec3(0.0);
+  float trans = 1.0;               // transmittance (= 1 - alpha), Beer-Lambert
+
+  if(disc > 0.0){
+    float sq = sqrt(disc);
+    float tNear = max(-bb - sq, 0.0);
+    float tFar  =      -bb + sq;
+
+    float span = tFar - tNear;
+    float dt = span / float(uMaxSteps);
+    dt = clamp(dt, 0.02, 0.16);
+
+    // Per-pixel start jitter breaks slice banding (static -> no shimmer).
+    float jit = h21(gl_FragCoord.xy);
+    float t = tNear + jit*dt;
+
+    for(int i=0;i<HARD;i++){
+      if(i>=uMaxSteps) break;
+      if(t>tFar) break;
+      vec3 p = pos + dir*t;
+
+      float dust;
+      float gas = densAt(p, dust);
+
+      // --- radiative transfer: emit then absorb, continuous (pitfalls.md #5) ---
+      // Emissivity ~ density^2 (recombination is a two-body process).
+      float emiss = gas*gas;
+      float u = ionization(p, gas);
+      vec3  ecol = emissionColor(u) * emiss * 6.5;
+
+      // Embedded stars: bright cores, inverse-square glow, occluded by any
+      // foreground dust because they accumulate under the same transmittance.
+      vec3 sglow = vec3(0.0);
+      vec3 d;
+      d=p-STAR0; sglow += blackbodyApprox(1.5)/(1.0+42.0*dot(d,d));
+      d=p-STAR1; sglow += blackbodyApprox(1.45)/(1.0+48.0*dot(d,d));
+      d=p-STAR2; sglow += blackbodyApprox(1.4)/(1.0+52.0*dot(d,d));
+      ecol += sglow*7.0;
+
+      // Optical depth this step: gas + dust both absorb; dust dominates.
+      float dtau = (gas*0.9 + dust*3.4) * dt;
+
+      acc   += trans * ecol * dt;
+      trans *= exp(-dtau);
+
+      if(trans < 0.006) break;     // fully extincted -- early out
+      t += dt;
+    }
+  }
+
+  vec3 col = acc + trans*background(dir);
+
+  // Tonemap: luminance Reinhard, NOT ACES.
+  // ACES is a cinema filmic curve; it intentionally compresses chroma in
+  // highlights -- correct for a black hole disk's huge dynamic range, wrong
+  // here where Hα red and [O III] teal are the entire point. Luminance
+  // Reinhard maps brightness (lum -> lum/(1+lum)) while leaving the
+  // chrominance vector proportional, so saturated colors stay saturated.
+  // Star cores still blow out because their luminance is high; the gas
+  // emission stays vivid because its chrominance-to-luminance ratio is high.
+  col *= 1.6;
+  float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  float lumOut = lum / (1.0 + lum);
+  col = col * (lumOut / max(lum, 1e-5));
+  col = clamp(col, 0.0, 1.0);
+  col = pow(col, vec3(0.4545));
+
+  vec2 qv=gl_FragCoord.xy/uRes;
+  col*=0.55+0.45*pow(16.0*qv.x*qv.y*(1.0-qv.x)*(1.0-qv.y),0.18);
+
+  float dither=(h21(gl_FragCoord.xy+fract(uTime*97.0))-0.5)/255.0*1.4;
+  col+=dither;
+
+  gl_FragColor=vec4(col,1.0);
+}`;
+
+const VERT = `attribute vec2 p; void main(){ gl_Position=vec4(p,0.0,1.0); }`;
+const FRAG_SRC = (derivExt ? "#extension GL_OES_standard_derivatives : enable\n#define HAS_DERIV\n" : "") + FRAG;
+
+function compile(type,src){
+  const s=gl.createShader(type); gl.shaderSource(s,src); gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)){ console.error(gl.getShaderInfoLog(s)); fail(); throw new Error("shader"); }
+  return s;
+}
+const prog=gl.createProgram();
+gl.attachShader(prog,compile(gl.VERTEX_SHADER,VERT));
+gl.attachShader(prog,compile(gl.FRAGMENT_SHADER,FRAG_SRC));
+gl.linkProgram(prog);
+if(!gl.getProgramParameter(prog,gl.LINK_STATUS)){ fail(); throw new Error("link"); }
+gl.useProgram(prog);
+
+const buf=gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+const loc=gl.getAttribLocation(prog,"p");
+gl.enableVertexAttribArray(loc);
+gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+
+const U={};
+["uRes","uTime","uCam","uRight","uUp","uFwd","uTan","uMaxSteps","uPalette"].forEach(n=>U[n]=gl.getUniformLocation(prog,n));
+
+const QUAL=[{steps:90,scale:0.6},{steps:170,scale:0.8},{steps:300,scale:1.0}];
+let state={q:1,pal:0,az:0.5,el:0.3,dist:12.0,tan:Math.tan(0.5*48*Math.PI/180)};
+let W=1,H=1,dpr=Math.min(window.devicePixelRatio||1,2);
+
+function resize(){
+  const s=QUAL[state.q].scale;
+  W=Math.max(2,Math.floor(window.innerWidth*dpr*s));
+  H=Math.max(2,Math.floor(window.innerHeight*dpr*s));
+  canvas.width=W; canvas.height=H;
+  canvas.style.width=window.innerWidth+"px"; canvas.style.height=window.innerHeight+"px";
+  gl.viewport(0,0,W,H);
+}
+window.addEventListener("resize",resize);
+
+function camBasis(){
+  const cy=Math.cos(state.el),sy=Math.sin(state.el),cx=Math.cos(state.az),sx=Math.sin(state.az);
+  const pos=[state.dist*cy*cx,state.dist*sy,state.dist*cy*sx];
+  let fx=-pos[0],fy=-pos[1],fz=-pos[2]; const fl=Math.hypot(fx,fy,fz); fx/=fl;fy/=fl;fz/=fl;
+  let rx=-fz,ry=0,rz=fx; const rl=Math.hypot(rx,ry,rz)||1; rx/=rl;rz/=rl;
+  const ux=ry*fz-rz*fy,uy=rz*fx-rx*fz,uz=rx*fy-ry*fx;
+  return {pos,fwd:[fx,fy,fz],right:[rx,ry,rz],up:[ux,uy,uz]};
+}
+
+let drag=false,lx=0,ly=0,lastInput=performance.now();
+function down(x,y){drag=true;lx=x;ly=y;canvas.classList.add("drag");lastInput=performance.now();}
+function move(x,y){ if(!drag)return; state.az+=(x-lx)*0.005; state.el+=(y-ly)*0.005;
+  state.el=Math.max(-1.45,Math.min(1.45,state.el)); lx=x;ly=y;lastInput=performance.now(); }
+function up(){drag=false;canvas.classList.remove("drag");}
+canvas.addEventListener("mousedown",e=>down(e.clientX,e.clientY));
+window.addEventListener("mousemove",e=>move(e.clientX,e.clientY));
+window.addEventListener("mouseup",up);
+canvas.addEventListener("touchstart",e=>{const t=e.touches[0];down(t.clientX,t.clientY);},{passive:true});
+canvas.addEventListener("touchmove",e=>{const t=e.touches[0];move(t.clientX,t.clientY);e.preventDefault();},{passive:false});
+canvas.addEventListener("touchend",up);
+canvas.addEventListener("wheel",e=>{ state.dist=Math.max(3.4,Math.min(26,state.dist*(1+Math.sign(e.deltaY)*0.08)));
+  lastInput=performance.now(); e.preventDefault(); },{passive:false});
+
+document.getElementById("quality").addEventListener("click",e=>{
+  const b=e.target.closest("button"); if(!b)return;
+  state.q=+b.dataset.q;
+  [...document.getElementById("quality").children].forEach(x=>x.setAttribute("aria-pressed",x===b?"true":"false"));
+  resize();
+});
+document.getElementById("palette").addEventListener("click",e=>{
+  const b=e.target.closest("button"); if(!b)return;
+  state.pal=+b.dataset.p;
+  [...document.getElementById("palette").children].forEach(x=>x.setAttribute("aria-pressed",x===b?"true":"false"));
+});
+
+let t0=performance.now();
+resize();
+function frame(now){
+  const dt=(now-t0)/1000; t0=now;
+  if((now-lastInput)>2500) state.az+=dt*0.10;
+  const b=camBasis();
+  gl.uniform2f(U.uRes,W,H);
+  gl.uniform1f(U.uTime,now*0.001);
+  gl.uniform3fv(U.uCam,b.pos);
+  gl.uniform3fv(U.uRight,b.right);
+  gl.uniform3fv(U.uUp,b.up);
+  gl.uniform3fv(U.uFwd,b.fwd);
+  gl.uniform1f(U.uTan,state.tan);
+  gl.uniform1i(U.uMaxSteps,QUAL[state.q].steps);
+  gl.uniform1i(U.uPalette,state.pal);
+  gl.drawArrays(gl.TRIANGLES,0,3);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

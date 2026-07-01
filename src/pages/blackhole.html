@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Schwarzschild — real-time geodesic black hole</title>
+<style>
+  :root{
+    --ink:#e9e6df;
+    --dim:#8a857c;
+    --line:rgba(233,230,223,0.14);
+    --accent:#ffb066;            /* borrowed from the disk's inner emission */
+    --bg:#000;
+    --mono:"SFMono-Regular",ui-monospace,"JetBrains Mono","Menlo",monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);overflow:hidden;color:var(--ink);
+    font-family:var(--mono);-webkit-font-smoothing:antialiased;}
+  #gl{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+  #gl.drag{cursor:grabbing}
+
+  /* ---- minimal technical overlay ---- */
+  .hud{position:fixed;pointer-events:none;z-index:10}
+  .tl{top:18px;left:20px;max-width:60vw}
+  .eyebrow{font-size:10px;letter-spacing:.34em;text-transform:uppercase;color:var(--dim)}
+  .title{font-size:15px;letter-spacing:.02em;margin-top:6px;font-weight:600}
+  .title b{color:var(--accent);font-weight:600}
+  .sub{font-size:11px;line-height:1.55;color:var(--dim);margin-top:8px;max-width:34ch}
+
+  .panel{bottom:18px;left:20px;pointer-events:auto;
+    border:1px solid var(--line);border-radius:10px;padding:12px 13px 13px;
+    background:rgba(8,8,9,0.42);backdrop-filter:blur(9px) saturate(1.1);
+    -webkit-backdrop-filter:blur(9px) saturate(1.1);min-width:228px}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:14px;margin:7px 0}
+  .row:first-child{margin-top:0}
+  .lab{font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:var(--dim)}
+  .val{font-size:11px;color:var(--ink);font-variant-numeric:tabular-nums}
+  .seg{display:flex;border:1px solid var(--line);border-radius:7px;overflow:hidden}
+  .seg button{appearance:none;border:0;background:transparent;color:var(--dim);
+    font:inherit;font-size:10px;letter-spacing:.1em;text-transform:uppercase;
+    padding:5px 9px;cursor:pointer;transition:background .15s,color .15s}
+  .seg button+button{border-left:1px solid var(--line)}
+  .seg button[aria-pressed="true"]{background:var(--accent);color:#1a1206}
+  .seg button:hover:not([aria-pressed="true"]){color:var(--ink)}
+  input[type=range]{-webkit-appearance:none;appearance:none;width:118px;height:2px;
+    background:var(--line);border-radius:2px;outline:none}
+  input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:12px;height:12px;
+    border-radius:50%;background:var(--accent);cursor:pointer;border:2px solid #1a1206}
+  input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;
+    background:var(--accent);cursor:pointer;border:2px solid #1a1206}
+  .toggle{pointer-events:auto;font-size:10px;letter-spacing:.1em;text-transform:uppercase;
+    color:var(--dim);cursor:pointer;user-select:none}
+  .toggle b{color:var(--accent)}
+
+  .tr{top:18px;right:20px;text-align:right}
+  .stat{font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums;line-height:1.7}
+  .stat b{color:var(--ink)}
+
+  .err{position:fixed;inset:0;display:none;place-items:center;padding:8vw;text-align:center;
+    z-index:30;background:#000}
+  .err p{max-width:44ch;font-size:13px;line-height:1.6;color:var(--ink)}
+  .err span{color:var(--accent)}
+
+  @media (max-width:560px){
+    .sub{display:none}
+    .tr{display:none}
+    .panel{min-width:0;left:12px;right:12px;bottom:12px}
+    .tl{left:14px;top:14px}
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+
+<div class="hud tl">
+  <div class="eyebrow">Schwarzschild geometry · r<sub>s</sub> = 1</div>
+  <div class="title">Real-time <b>geodesic</b> black hole</div>
+  <div class="sub">Each pixel integrates a curved null geodesic through the metric — light bends, so what you see behind the hole is lensed around it. Drag to orbit · scroll to zoom.</div>
+</div>
+
+<div class="hud tr">
+  <div class="stat"><b id="fps">–</b> fps</div>
+  <div class="stat"><b id="res">–</b> px</div>
+  <div class="stat"><span id="steps">–</span> steps/ray</div>
+</div>
+
+<div class="hud panel">
+  <div class="row">
+    <span class="lab">Integration</span>
+    <div class="seg" id="quality" role="group" aria-label="quality">
+      <button data-q="0">Low</button>
+      <button data-q="1" aria-pressed="true">Med</button>
+      <button data-q="2">High</button>
+    </div>
+  </div>
+  <div class="row">
+    <span class="lab">Disk</span>
+    <input id="disk" type="range" min="0" max="1" step="0.01" value="1">
+  </div>
+  <div class="row">
+    <span class="lab">Doppler beaming</span>
+    <input id="doppler" type="range" min="0" max="1" step="0.01" value="1">
+  </div>
+  <div class="row">
+    <span class="lab">Inclination</span>
+    <span class="val" id="inclVal">9°</span>
+  </div>
+  <div class="row">
+    <span class="toggle" id="spinToggle">Auto-orbit · <b id="spinState">on</b></span>
+    <span class="val" id="rVal">r 9.0</span>
+  </div>
+</div>
+
+<div class="err" id="err"><p>This needs <span>WebGL</span> with <span>high-precision</span> floats, which your browser/GPU didn't provide. Try a desktop browser with hardware acceleration enabled.</p></div>
+
+<script>
+"use strict";
+const canvas = document.getElementById("gl");
+const gl = canvas.getContext("webgl", {antialias:false, depth:false, stencil:false,
+  preserveDrawingBuffer:false, powerPreference:"high-performance"})
+  || canvas.getContext("experimental-webgl");
+
+function fail(){ document.getElementById("err").style.display="grid"; }
+if(!gl){ fail(); throw new Error("no webgl"); }
+
+// highp is mandatory: geodesic integration drifts badly in mediump.
+const hp = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT);
+if(!hp || hp.precision < 23){ fail(); throw new Error("no highp"); }
+
+// Used by fbmAA() to band-limit the disk's procedural noise and avoid
+// moire aliasing under lensing compression / perspective foreshortening.
+// Near-universally supported, but fbmAA degrades gracefully without it.
+const derivExt = gl.getExtension("OES_standard_derivatives");
+
+/* ---------------------------------------------------------------------------
+   FRAGMENT SHADER
+   Integrates null geodesics in the Schwarzschild metric (units r_s = 1, M = 1/2).
+   In the orbital plane the photon obeys  d²u/dφ² + u = 3M u²  (u = 1/r).
+   Reduced to a Cartesian central "force" that reproduces it exactly:
+       a = -1.5 · h² · x / r⁵      with  h² = |x × v|²  (conserved).
+   This gives the correct photon sphere at r = 1.5 and full GR light bending,
+   unlike a fake space-warp. Velocity-Verlet, adaptive step.
+--------------------------------------------------------------------------- */
+const FRAG = `
+precision highp float;
+
+uniform vec2  uRes;
+uniform float uTime;
+uniform vec3  uCam;       // camera position
+uniform vec3  uRight;     // camera basis
+uniform vec3  uUp;
+uniform vec3  uFwd;
+uniform float uTan;       // tan(fov/2)
+uniform int   uMaxSteps;
+uniform float uDisk;      // disk brightness 0..1
+uniform float uDopAmt;    // doppler beaming amount 0..1
+
+const float R_S    = 1.0;     // event horizon (Schwarzschild radius)
+const float DISK_I = 3.0;     // ISCO -- innermost stable circular orbit
+                              // for a non-spinning Schwarzschild hole.
+                              // Matter cannot stably orbit closer than this.
+const float DISK_O = 11.0;    // outer disk edge -- pushed wider so the
+                              // lensed image of the disk's far side wraps
+                              // visibly over and under the shadow, which is
+                              // the iconic black-hole silhouette.
+const float ESCAPE = 56.0;
+const int   HARD   = 600;     // compile-time loop ceiling
+
+// ---------- hashing / noise ----------
+float h21(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
+float h31(vec3 p){ p=fract(p*0.1031); p+=dot(p,p.zyx+31.32); return fract((p.x+p.y)*p.z); }
+float noise2(vec2 p){
+  vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  float a=h21(i), b=h21(i+vec2(1,0)), c=h21(i+vec2(0,1)), d=h21(i+vec2(1,1));
+  return mix(mix(a,b,f.x), mix(c,d,f.x), f.y);
+}
+float fbm(vec2 p){ float s=0.0,a=0.5; for(int i=0;i<5;i++){ s+=a*noise2(p); p=p*2.02+11.3; a*=0.5; } return s; }
+
+// tanh(x/k)*k, built from exp() since GLSL ES 1.00 (WebGL1) has no tanh()
+// builtin -- that's only available from GLSL ES 3.00 (WebGL2) onward.
+// Used to saturate the disk spiral's time-winding rate so it plateaus
+// instead of accelerating forever the longer the page stays open.
+float satTime(float x, float k){
+  float e=exp(-2.0*x/k);
+  return k*(1.0-e)/(1.0+e);
+}
+
+// Band-limited fbm: same noise, but each octave fades out once its
+// screen-space footprint (via fwidth) exceeds ~1 noise cell -- i.e. once a
+// single pixel would need to average more than one cycle of that octave to
+// represent it correctly. Without this, any place the projection compresses
+// many noise cycles into one pixel (lensing compression near the photon
+// ring, or just ordinary perspective foreshortening near a disk's outer
+// edge) aliases into regular moire grooves instead of blurring smoothly.
+// This is the standard fix for procedural-noise aliasing when there's no
+// real mipmap chain to fall back on. Falls back to plain fbm if the
+// derivative extension isn't available on this GPU.
+float fbmAA(vec2 p){
+  float s=0.0, a=0.5;
+#ifdef HAS_DERIV
+  float fw=length(fwidth(p))+1e-4;
+#endif
+  for(int i=0;i<5;i++){
+#ifdef HAS_DERIV
+    // Threshold sets where each octave starts fading. 1.6 was too
+    // aggressive -- it killed mid-frequencies too, leaving disk texture
+    // as a flat blob. 2.2 only fades the truly unresolvable highest
+    // octaves while keeping the visible structure of the lower ones.
+    float atten=clamp(2.2-fw,0.0,1.0);
+    s+=a*noise2(p)*atten;
+    fw*=2.02;
+#else
+    s+=a*noise2(p);
+#endif
+    p=p*2.02+11.3; a*=0.5;
+  }
+  return s;
+}
+
+// blackbody-ish ramp driven by a normalized "temperature" t (can exceed 1 via doppler)
+vec3 temp(float t){
+  t=clamp(t,0.0,1.6);
+  vec3 ember=vec3(0.95,0.30,0.07);
+  vec3 amber=vec3(1.00,0.62,0.22);
+  vec3 white=vec3(1.00,0.95,0.82);
+  vec3 blue =vec3(0.74,0.82,1.05);
+  vec3 c=mix(ember,amber,smoothstep(0.0,0.40,t));
+  c=mix(c,white,smoothstep(0.38,0.85,t));
+  c=mix(c,blue ,smoothstep(0.95,1.55,t));
+  return c;
+}
+
+// procedural starfield + faint nebula for escaped rays
+vec3 background(vec3 d){
+  d=normalize(d);
+  vec3 col=vec3(0.0);
+  // nebula wash
+  float n=fbm(d.xy*2.0+d.z*1.3+vec2(3.0))*fbm(d.zx*1.6-1.0);
+  col += mix(vec3(0.012,0.016,0.03), vec3(0.05,0.03,0.07), n)*0.7;
+  // three star layers
+  for(int L=0;L<3;L++){
+    float sc=46.0+float(L)*70.0;
+    vec3 g=d*sc;
+    vec3 id=floor(g); vec3 f=fract(g)-0.5;
+    float rnd=h31(id+float(L)*19.7);
+    if(rnd>0.965){
+      vec3 off=vec3(h31(id+1.3),h31(id+2.7),h31(id+5.1))-0.5;
+      float dist=length(f-off*0.6);
+      float b=smoothstep(0.16,0.0,dist);
+      float tw=0.6+0.4*sin(uTime*2.0+rnd*40.0);
+      vec3 sc2=mix(vec3(1.0,0.86,0.7),vec3(0.75,0.85,1.0),h31(id+9.9));
+      col += sc2*b*b*(rnd-0.965)*32.0*tw;
+    }
+  }
+  return col;
+}
+
+void main(){
+  vec2 uv=(gl_FragCoord.xy*2.0-uRes)/uRes.y;
+
+  vec3 pos=uCam;
+  vec3 dir=normalize(uFwd + uv.x*uTan*uRight + uv.y*uTan*uUp);
+
+  vec3 hv=cross(pos,dir);
+  float h2=dot(hv,hv);                 // conserved specific angular momentum²
+
+  vec3 accCol=vec3(0.0);               // accumulated disk emission (front-to-back)
+  float alpha=0.0;
+  float minR=1e9;                      // closest approach (for photon-ring glow)
+  bool captured=false, escaped=false;
+
+  vec3 acc=-1.5*h2*pos/pow(dot(pos,pos),2.5);
+
+  for(int i=0;i<HARD;i++){
+    if(i>=uMaxSteps) break;
+    float r2=dot(pos,pos);
+    float r=sqrt(r2);
+    minR=min(minR,r);
+    if(r<R_S){ captured=true; break; }
+    if(r>ESCAPE){ escaped=true; break; }
+
+    // Adaptive step, blended smoothly rather than branched. A hard
+    // if(r<4.0) branch here previously caused dt to jump discontinuously
+    // (e.g. 0.16 -> 0.4 right at r=4, which sits inside the visible disk) --
+    // that abrupt change in sampling cadence beat against the screen pixel
+    // grid and showed up as a literal mesh/grid pattern, worst in the
+    // strongly-lensed region where rays cross r=4 repeatedly at different
+    // phases. A continuous blend removes the discontinuity entirely.
+    float fineStep   = clamp(0.04*r, 0.012, 0.2);
+    float coarseStep = clamp(0.10*r, 0.018, 1.0);
+    float stepBlend  = smoothstep(3.0, 5.0, r);
+    float dt = mix(fineStep, coarseStep, stepBlend);
+
+    // velocity-Verlet
+    vec3 nPos=pos + dir*dt + 0.5*acc*dt*dt;
+    float nr2=dot(nPos,nPos);
+    vec3 nAcc=-1.5*h2*nPos/(nr2*nr2*sqrt(nr2));
+    vec3 nDir=dir + 0.5*(acc+nAcc)*dt;
+
+    // --- accretion disk: continuous volume-integrated emission near y=0 ---
+    // Earlier versions detected disk crossings with a binary test --
+    // (pos.y*nPos.y)<0.0 -- and took one point-sample exactly there. That's
+    // point-sampling something that's physically continuous (disk surface
+    // brightness), and whether any given discrete step happens to bracket
+    // y=0 depends on the step's exact phase relative to the plane, which
+    // shifts slightly from pixel to pixel as lensing bends each ray
+    // differently. That phase-dependence is what aliased into the visible
+    // "wireframe" -- the marching grid itself becoming visible. Smoothing
+    // the step size earlier removed one source of that (a discontinuity in
+    // the grid's spacing) but not this one, since the test itself was still
+    // a hard binary event regardless of how smoothly dt varied.
+    //
+    // Fix: accumulate a continuous Gaussian-weighted contribution near y=0
+    // at every step, with the Gaussian's width capped to never be smaller
+    // than what dt can resolve (same anti-aliasing principle used for
+    // fbmAA's octaves). There is no longer any binary crossing event to
+    // alias. This replaces both the old crossing block and the separate
+    // haze block, which existed only to paper over this same point-sampling
+    // problem -- now solved at the source, so the patch is redundant.
+    if(uDisk>0.001 && alpha<0.985){
+      float rd=length(pos.xz);
+      if(rd>DISK_I-0.4 && rd<DISK_O+0.6){
+        float tn=clamp((rd-DISK_I)/(DISK_O-DISK_I),0.0,1.0);
+
+        // turbulent spiral arms, sheared by keplerian rotation -- rotated
+        // Cartesian vector, never a raw atan() angle (branch-cut seam).
+        float w=pow(rd,-1.5);
+        // tSat saturates instead of growing forever: raw uTime here meant
+        // the winding rate (and its derivative w.r.t. radius, via w) scaled
+        // with however long the page had been open, so after a while the
+        // spiral wound tighter than any screen resolution could represent
+        // -- no amount of band-limiting in fbmAA can rescue a base rotation
+        // rate that's itself accelerating without bound. tanh caps it to a
+        // steady-state winding after ~16s, behaving like raw uTime before
+        // that so early-session appearance is unchanged.
+        float tSat = satTime(uTime, 16.0);
+        float twist = tSat*w*7.0 - 7.5/sqrt(rd);
+        float ct=cos(twist), st=sin(twist);
+        vec2 p = pos.xz/rd;
+        vec2 rp = vec2(ct*p.x-st*p.y, st*p.x+ct*p.y);
+
+        float freq = mix(2.6,6.0,tn);
+        vec2 swirl = rp*freq + vec2(rd*0.07, -rd*0.045);
+        float tex = fbmAA(swirl);
+        float band = fbmAA(swirl*1.7 + 4.0);
+        float density=smoothstep(0.15,0.92,tex)*(0.5+0.5*band);
+
+        float radial=pow(1.0-tn,1.4)*smoothstep(0.0,0.10,tn)*smoothstep(1.0,0.78,tn);
+        float emis=radial*density;
+
+        // relativistic doppler beaming from orbital motion
+        vec3 vel=normalize(vec3(-pos.z,0.0,pos.x));      // prograde tangent
+        float beta=min(sqrt(0.5/rd),0.86);                // v=sqrt(M/r), M=0.5
+        vec3 toCam=normalize(-dir);
+        float los=dot(vel,toCam)*beta;
+        float gamma=inversesqrt(max(1.0-beta*beta,1e-3));
+        float delta=1.0/max(gamma*(1.0-los),1e-3);
+        float grav=sqrt(max(1.0-R_S/rd,0.0));
+        float shift=mix(1.0, delta*grav, uDopAmt);
+        float beam =mix(1.0, pow(delta,3.0), uDopAmt);
+
+        float t=0.62*pow(1.0-tn,0.7);
+        vec3 c=temp(t*shift) * beam * (0.9+0.6*grav);
+
+        // Width capped to dt: near the hole (small dt) the disk reads as
+        // crisp/thin; far out (large dt, where a single sample per step
+        // could never resolve a thin sheet anyway) it widens just enough
+        // to stay alias-free, trading a touch of softness for no grid.
+        float kBand=min(40.0, 1.0/((dt*0.85)*(dt*0.85)+1e-4));
+        float yProfile=exp(-pos.y*pos.y*kBand);
+
+        // wnorm integrates to a constant (sqrt(pi)) regardless of kBand,
+        // so total brightness through a full pass near the plane stays
+        // consistent whether the local step is fine or coarse -- this is
+        // what keeps the disk's overall brightness matching the old
+        // point-sample version rather than drifting with step size.
+        float wnorm = sqrt(kBand)*dt;
+
+        float aStep = clamp(emis*0.85*yProfile*wnorm, 0.0, 1.0)*uDisk;
+        accCol += (1.0-alpha)*c*emis*yProfile*wnorm*1.35*uDisk;
+        alpha  += (1.0-alpha)*aStep;
+      }
+    }
+
+    pos=nPos; dir=nDir; acc=nAcc;
+  }
+
+  vec3 col;
+  if(captured){
+    // A backward-traced ray that dips below the horizon does not
+    // correspond to any valid forward-time photon path reaching the
+    // camera -- nothing escapes from inside r<R_S. Any disk/haze color
+    // accumulated in accCol along the way to that point is geometrically
+    // incidental to the backward march, not real light reaching the
+    // camera, so it must be discarded entirely rather than just skipping
+    // the glow terms. The shadow is flatly black, full stop.
+    col=vec3(0.0);
+  } else {
+    col=accCol;
+    col += (1.0-alpha)*background(dir);
+
+    // photon-ring glow: ONLY for rays that grazed r≈1.5 and escaped.
+    // Captured rays also pass close to r=1.5 on their way in, but their
+    // minR there is incidental, not a near-miss -- they must stay flat
+    // black, so this glow is intentionally excluded from the captured branch.
+    //
+    // Two-component glow: a tight near-white-hot core (this is the actual
+    // light source -- it should overexpose like one) sitting on a softer,
+    // wider amber skirt that gives it falloff/bloom instead of a hard edge.
+    float d=minR-1.49;
+    float core=exp(-pow(d*10.0,2.0));
+    float halo=exp(-pow(d*3.2,2.0));
+    vec3 hot =vec3(1.35,1.22,1.02);      // near-white, slightly warm -- the "filament" itself
+    vec3 skirt=vec3(1.08,0.60,0.24);     // amber bloom around it
+    vec3 ringCol=mix(skirt,hot,core);
+    float ringI=halo*0.65 + core*3.4;
+    col += ringCol*ringI*(1.0-alpha*0.35);
+
+    // soft outer shadow rim, same logic
+    float rim=exp(-pow((minR-1.0)*4.0,2.0));
+    col += rim*vec3(0.9,0.55,0.3)*0.10*(1.0-alpha);
+  }
+
+  // ACES filmic tonemap + gamma
+  vec3 x=col*0.85;
+  col=clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);
+  col=pow(col,vec3(0.4545));
+
+  // gentle vignette
+  vec2 q=gl_FragCoord.xy/uRes;
+  col*=0.55+0.45*pow(16.0*q.x*q.y*(1.0-q.x)*(1.0-q.y),0.18);
+
+  // temporal dither: breaks 8-bit banding on smooth gradients (nebula,
+  // vignette, ring falloff) without reading as visible grain -- it's
+  // animated frame-to-frame so the eye/TAA-like persistence averages it
+  // out rather than seeing a fixed noise pattern.
+  float dither=(h21(gl_FragCoord.xy + fract(uTime*97.0))-0.5)/255.0*1.4;
+  col+=dither;
+
+  gl_FragColor=vec4(col,1.0);
+}`;
+
+const VERT = `attribute vec2 p; void main(){ gl_Position=vec4(p,0.0,1.0); }`;
+
+// #extension pragmas must be the first thing in the source, before even
+// `precision` -- so the prefix is prepended here rather than inside the
+// FRAG template itself.
+const FRAG_SRC = (derivExt ? "#extension GL_OES_standard_derivatives : enable\n#define HAS_DERIV\n" : "") + FRAG;
+
+function compile(type,src){
+  const s=gl.createShader(type); gl.shaderSource(s,src); gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)){
+    console.error(gl.getShaderInfoLog(s)); fail(); throw new Error("shader");
+  }
+  return s;
+}
+const prog=gl.createProgram();
+gl.attachShader(prog,compile(gl.VERTEX_SHADER,VERT));
+gl.attachShader(prog,compile(gl.FRAGMENT_SHADER,FRAG_SRC));
+gl.linkProgram(prog);
+if(!gl.getProgramParameter(prog,gl.LINK_STATUS)){ fail(); throw new Error("link"); }
+gl.useProgram(prog);
+
+const buf=gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1, 3,-1, -1,3]),gl.STATIC_DRAW);
+const loc=gl.getAttribLocation(prog,"p");
+gl.enableVertexAttribArray(loc);
+gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+
+const U={};
+["uRes","uTime","uCam","uRight","uUp","uFwd","uTan","uMaxSteps","uDisk","uDopAmt"]
+  .forEach(n=>U[n]=gl.getUniformLocation(prog,n));
+
+/* ---------------- camera + state ---------------- */
+const QUAL=[ {steps:160,scale:0.6}, {steps:300,scale:0.8}, {steps:480,scale:1.0} ];
+let state={ q:1, az:0.5, el:9*Math.PI/180, dist:9.0, autoOrbit:true,
+            disk:1, doppler:1, tan:Math.tan(0.5*48*Math.PI/180) };
+
+let W=1,H=1, dpr=Math.min(window.devicePixelRatio||1, 2);
+function resize(){
+  const s=QUAL[state.q].scale;
+  W=Math.max(2,Math.floor(window.innerWidth*dpr*s));
+  H=Math.max(2,Math.floor(window.innerHeight*dpr*s));
+  canvas.width=W; canvas.height=H;
+  canvas.style.width=window.innerWidth+"px";
+  canvas.style.height=window.innerHeight+"px";
+  gl.viewport(0,0,W,H);
+  document.getElementById("res").textContent=W+"×"+H;
+}
+window.addEventListener("resize",resize);
+
+function camBasis(){
+  const cy=Math.cos(state.el), sy=Math.sin(state.el);
+  const cx=Math.cos(state.az), sx=Math.sin(state.az);
+  const pos=[state.dist*cy*cx, state.dist*sy, state.dist*cy*sx];
+  // look at origin
+  let fx=-pos[0],fy=-pos[1],fz=-pos[2];
+  let fl=Math.hypot(fx,fy,fz); fx/=fl;fy/=fl;fz/=fl;
+  // right = normalize(cross(fwd, worldUp)); worldUp=(0,1,0)  -> (-fz,0,fx)
+  let rx=-fz, ry=0, rz=fx;
+  let rl=Math.hypot(rx,ry,rz)||1; rx/=rl;rz/=rl;
+  // up = cross(right, fwd)
+  let ux=ry*fz-rz*fy, uy=rz*fx-rx*fz, uz=rx*fy-ry*fx;
+  return {pos,fwd:[fx,fy,fz],right:[rx,ry,rz],up:[ux,uy,uz]};
+}
+
+/* ---------------- input ---------------- */
+let drag=false,lx=0,ly=0,lastInput=performance.now();
+function down(x,y){drag=true;lx=x;ly=y;canvas.classList.add("drag");lastInput=performance.now();}
+function move(x,y){
+  if(!drag) return;
+  state.az += (x-lx)*0.005;
+  state.el += (y-ly)*0.005;
+  state.el = Math.max(-1.45, Math.min(1.45, state.el));
+  lx=x; ly=y; lastInput=performance.now();
+}
+function up(){drag=false;canvas.classList.remove("drag");}
+canvas.addEventListener("mousedown",e=>down(e.clientX,e.clientY));
+window.addEventListener("mousemove",e=>move(e.clientX,e.clientY));
+window.addEventListener("mouseup",up);
+canvas.addEventListener("touchstart",e=>{const t=e.touches[0];down(t.clientX,t.clientY);},{passive:true});
+canvas.addEventListener("touchmove",e=>{const t=e.touches[0];move(t.clientX,t.clientY);e.preventDefault();},{passive:false});
+canvas.addEventListener("touchend",up);
+canvas.addEventListener("wheel",e=>{
+  state.dist=Math.max(2.6,Math.min(28,state.dist*(1+Math.sign(e.deltaY)*0.08)));
+  lastInput=performance.now(); e.preventDefault();
+},{passive:false});
+
+/* ---------------- UI wiring ---------------- */
+const qSeg=document.getElementById("quality");
+qSeg.addEventListener("click",e=>{
+  const b=e.target.closest("button"); if(!b) return;
+  state.q=+b.dataset.q;
+  [...qSeg.children].forEach(x=>x.setAttribute("aria-pressed", x===b?"true":"false"));
+  resize();
+});
+document.getElementById("disk").addEventListener("input",e=>state.disk=+e.target.value);
+document.getElementById("doppler").addEventListener("input",e=>state.doppler=+e.target.value);
+const spinToggle=document.getElementById("spinToggle"), spinState=document.getElementById("spinState");
+spinToggle.addEventListener("click",()=>{
+  state.autoOrbit=!state.autoOrbit;
+  spinState.textContent=state.autoOrbit?"on":"off";
+});
+
+const fpsEl=document.getElementById("fps"), stepsEl=document.getElementById("steps"),
+      inclEl=document.getElementById("inclVal"), rEl=document.getElementById("rVal");
+
+/* ---------------- render loop ---------------- */
+let t0=performance.now(), frames=0, fpsT=t0;
+resize();
+function frame(now){
+  const dt=(now-t0)/1000; t0=now;
+  if(state.autoOrbit && (now-lastInput)>2500) state.az += dt*0.12;
+
+  const b=camBasis();
+  gl.uniform2f(U.uRes,W,H);
+  gl.uniform1f(U.uTime,now*0.001);
+  gl.uniform3fv(U.uCam,b.pos);
+  gl.uniform3fv(U.uRight,b.right);
+  gl.uniform3fv(U.uUp,b.up);
+  gl.uniform3fv(U.uFwd,b.fwd);
+  gl.uniform1f(U.uTan,state.tan);
+  gl.uniform1i(U.uMaxSteps,QUAL[state.q].steps);
+  gl.uniform1f(U.uDisk,state.disk);
+  gl.uniform1f(U.uDopAmt,state.doppler);
+  gl.drawArrays(gl.TRIANGLES,0,3);
+
+  frames++;
+  if(now-fpsT>500){
+    fpsEl.textContent=Math.round(frames*1000/(now-fpsT));
+    frames=0; fpsT=now;
+    stepsEl.textContent=QUAL[state.q].steps;
+    inclEl.textContent=Math.round(state.el*180/Math.PI)+"°";
+    rEl.textContent="r "+state.dist.toFixed(1);
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

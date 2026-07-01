@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Celestial object — real-time raymarched shader</title>
+<style>
+  :root{
+    --ink:#e9e6df; --dim:#8a857c; --line:rgba(233,230,223,0.14);
+    --accent:#7fb0ff; /* pick a color matching this object's character */
+    --bg:#000; --mono:"SFMono-Regular",ui-monospace,"JetBrains Mono","Menlo",monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);overflow:hidden;color:var(--ink);
+    font-family:var(--mono);-webkit-font-smoothing:antialiased;}
+  #gl{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+  #gl.drag{cursor:grabbing}
+  .hud{position:fixed;pointer-events:none;z-index:10}
+  .tl{top:18px;left:20px;max-width:60vw}
+  .eyebrow{font-size:10px;letter-spacing:.34em;text-transform:uppercase;color:var(--dim)}
+  .title{font-size:15px;letter-spacing:.02em;margin-top:6px;font-weight:600}
+  .panel{bottom:18px;left:20px;pointer-events:auto;border:1px solid var(--line);border-radius:10px;
+    padding:12px 13px 13px;background:rgba(8,8,9,0.42);backdrop-filter:blur(9px) saturate(1.1);
+    -webkit-backdrop-filter:blur(9px) saturate(1.1);min-width:200px}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:14px;margin:7px 0}
+  .lab{font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:var(--dim)}
+  .seg{display:flex;border:1px solid var(--line);border-radius:7px;overflow:hidden}
+  .seg button{appearance:none;border:0;background:transparent;color:var(--dim);font:inherit;
+    font-size:10px;letter-spacing:.1em;text-transform:uppercase;padding:5px 9px;cursor:pointer}
+  .seg button+button{border-left:1px solid var(--line)}
+  .seg button[aria-pressed="true"]{background:var(--accent);color:#0a0e14}
+  .err{position:fixed;inset:0;display:none;place-items:center;padding:8vw;text-align:center;
+    z-index:30;background:#000;color:var(--ink);font-family:var(--mono);font-size:13px}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div class="hud tl">
+  <div class="eyebrow">[regime / governing physics, e.g. "Schwarzschild geometry"]</div>
+  <div class="title">[Object name]</div>
+</div>
+<div class="hud panel">
+  <div class="row">
+    <span class="lab">Integration</span>
+    <div class="seg" id="quality">
+      <button data-q="0">Low</button><button data-q="1" aria-pressed="true">Med</button><button data-q="2">High</button>
+    </div>
+  </div>
+</div>
+<div class="err" id="err">This needs WebGL with high-precision floats, which your browser/GPU didn't provide.</div>
+
+<script>
+"use strict";
+const canvas = document.getElementById("gl");
+const gl = canvas.getContext("webgl", {antialias:false, depth:false, stencil:false,
+  preserveDrawingBuffer:false, powerPreference:"high-performance"}) || canvas.getContext("experimental-webgl");
+function fail(){ document.getElementById("err").style.display="grid"; }
+if(!gl){ fail(); throw new Error("no webgl"); }
+
+const hp = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT);
+if(!hp || hp.precision < 23){ fail(); throw new Error("no highp"); }
+
+// Used by fbmAA() to band-limit procedural noise and avoid aliasing under
+// magnification (lensing compression, perspective foreshortening). Near-
+// universally supported; fbmAA degrades gracefully without it.
+const derivExt = gl.getExtension("OES_standard_derivatives");
+
+const FRAG = `
+precision highp float;
+
+uniform vec2  uRes;
+uniform float uTime;
+uniform vec3  uCam, uRight, uUp, uFwd;
+uniform float uTan;
+uniform int   uMaxSteps;
+
+// === OBJECT PHYSICS GOES HERE: declare any object-specific uniforms,
+// e.g. uSpinRate for a pulsar, uDopAmt for disk Doppler strength, etc. ===
+
+const int   HARD      = 600;  // compile-time loop ceiling (see pitfalls.md #1)
+                               // -- universal; every transport loop uses it.
+
+// ---------- hashing / noise ----------
+float h21(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
+float noise2(vec2 p){
+  vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  float a=h21(i), b=h21(i+vec2(1,0)), c=h21(i+vec2(0,1)), d=h21(i+vec2(1,1));
+  return mix(mix(a,b,f.x), mix(c,d,f.x), f.y);
+}
+float fbm(vec2 p){ float s=0.0,a=0.5; for(int i=0;i<5;i++){ s+=a*noise2(p); p=p*2.02+11.3; a*=0.5; } return s; }
+
+// Band-limited fbm -- see references/shader-pitfalls.md #2. Use this for
+// any procedural texture near the object, NOT plain fbm, or it will alias
+// under lensing/foreshortening.
+float fbmAA(vec2 p){
+  float s=0.0, a=0.5;
+#ifdef HAS_DERIV
+  float fw=length(fwidth(p))+1e-4;
+#endif
+  for(int i=0;i<5;i++){
+#ifdef HAS_DERIV
+    float atten=clamp(2.2-fw,0.0,1.0);
+    s+=a*noise2(p)*atten; fw*=2.02;
+#else
+    s+=a*noise2(p);
+#endif
+    p=p*2.02+11.3; a*=0.5;
+  }
+  return s;
+}
+
+// tanh(x/k)*k without relying on tanh(), which doesn't exist in GLSL ES
+// 1.00/WebGL1 (see pitfalls.md #1). Use this to saturate any time-driven
+// rotation/winding rate -- see pitfalls.md #7.
+float satTime(float x, float k){ float e=exp(-2.0*x/k); return k*(1.0-e)/(1.0+e); }
+
+// Universal blackbody-ish ramp -- APPROXIMATION, not a literal Planck-law
+// -> CIE XYZ -> RGB computation, see references/phenomena-physics.md.
+// t is a normalized temperature you calibrate per object (0..1.6).
+vec3 blackbodyApprox(float t){
+  t=clamp(t,0.0,1.6);
+  vec3 ember=vec3(0.95,0.30,0.07), amber=vec3(1.00,0.62,0.22),
+       white=vec3(1.00,0.95,0.82), blue=vec3(0.74,0.82,1.05);
+  vec3 c=mix(ember,amber,smoothstep(0.0,0.40,t));
+  c=mix(c,white,smoothstep(0.38,0.85,t));
+  c=mix(c,blue ,smoothstep(0.95,1.55,t));
+  return c;
+}
+
+// Future: polarization transport (Stokes parameters), Faraday rotation.
+// Real synchrotron-adjacent emission near compact objects is significantly
+// polarized; modern renders increasingly model this. Out of scope for a
+// real-time single-pass shader -- full Stokes transport is a substantial
+// undertaking -- but it's the right next physics to add if extending this
+// further, not something to silently omit without noting.
+
+// procedural starfield for escaped rays. NOTE: this is sampled with dir
+// AFTER the marching loop has bent it -- the lensing is already applied by
+// the time this is called, not painted on afterward. The synthetic content
+// of the starfield itself (vs. a captured real-sky environment map) is the
+// only non-physical part here, not the lensing workflow.
+vec3 background(vec3 d){
+  d=normalize(d);
+  vec3 col=vec3(0.012,0.013,0.02);
+  for(int L=0;L<3;L++){
+    float sc=46.0+float(L)*70.0;
+    vec3 g=d*sc, id=floor(g), f=fract(g)-0.5;
+    float rnd=h21(id.xy+id.z*19.7+float(L));
+    if(rnd>0.965){
+      float b=smoothstep(0.16,0.0,length(f.xy));
+      col += vec3(0.9,0.92,1.0)*b*b*(rnd-0.965)*32.0;
+    }
+  }
+  return col;
+}
+
+// ============================================================================
+// TRANSPORT MODULE -- the ONE swappable region. Everything above (camera,
+// noise, blackbody, background) and everything below (main, tonemap, pipeline)
+// is object-INDEPENDENT and should not change between objects. This function
+// is where you pick the transport model from phenomena-physics.md:
+//
+//   A. Geodesic bend       -- implemented below (compact objects)
+//   B. Volumetric emit/abs -- see assets/example-nebula.html for a full one
+//   C. Surface hit + shade -- analytic sphere intersect + BRDF/limb-darkening
+//   D. Scattering medium   -- like B with a phase function toward the source
+//
+// It takes a camera ray (ro, rd) and returns final linear color INCLUDING the
+// background composite. main() only tonemaps what this returns. Swap the body
+// for your object's transport; do not push transport logic up into main().
+// ============================================================================
+
+// ---- Geodesic transport (default): Schwarzschild null geodesics ----
+// The DEFINING feature is light bending; DERIVE the acceleration from the
+// reduced geodesic equation (phenomena-physics.md), do NOT fake it with a
+// tunable inverse-square pull (that gives wrong deflection at every impact
+// parameter). For a non-compact object this whole module is the wrong one --
+// use B/C/D instead, don't just zero the acceleration and keep the loop.
+const float R_OBJECT = 1.0;   // event horizon / surface radius (r_s units)
+const float ESCAPE   = 56.0;
+
+vec3 fieldAccel(vec3 pos, float h2){
+  // d^2u/dphi^2 + u = 3 M u^2, in Cartesian central-force form.
+  // accel = -1.5 * h2 * pos / r^5  (exact reduction; see physics doc).
+  float r2 = dot(pos,pos);
+  return -1.5 * h2 * pos / (r2*r2*sqrt(r2));
+}
+
+vec3 traceAndShade(vec3 ro, vec3 rd){
+  vec3 pos = ro, dir = rd;
+  vec3 hv = cross(pos, dir);
+  float h2 = dot(hv, hv);              // conserved angular momentum^2
+  vec3 acc = fieldAccel(pos, h2);
+  bool absorbed = false;
+
+  // (Object emission -- disk/jet/beam -- accumulates here for the full build;
+  //  the bare scaffold just renders the shadow + lensed background.)
+  vec3 accCol = vec3(0.0);
+  float alpha = 0.0;
+
+  for(int i=0;i<HARD;i++){
+    if(i>=uMaxSteps) break;
+    float r = length(pos);
+    if(r < R_OBJECT){ absorbed = true; break; }
+    if(r > ESCAPE) break;
+
+    // Adaptive step, SMOOTH in position (pitfalls.md #6), curvature-aware:
+    // tie step to local acceleration, not radius alone.
+    float curveScale = 1.0/(1.0+18.0*length(acc));
+    float fineStep   = clamp(0.04*r*curveScale, 0.012, 0.2);
+    float coarseStep = clamp(0.10*r*curveScale, 0.018, 1.0);
+    float dt = mix(fineStep, coarseStep, smoothstep(3.0,5.0,r));
+
+    vec3 nPos = pos + dir*dt + 0.5*acc*dt*dt;
+    vec3 nAcc = fieldAccel(nPos, h2);
+    vec3 nDir = dir + 0.5*(acc+nAcc)*dt;
+
+    // === object emission near a feature goes here: continuous Gaussian-
+    // profile accumulation (pitfalls.md #5), NEVER a binary crossing test.
+
+    pos = nPos; dir = nDir; acc = nAcc;
+  }
+
+  // Absorbed paths must discard ALL accumulated color, not just glow (#8).
+  if(absorbed) return vec3(0.0);
+  return accCol + (1.0-alpha)*background(dir);
+}
+
+void main(){
+  vec2 uv = (gl_FragCoord.xy*2.0 - uRes)/uRes.y;
+  vec3 ro = uCam;
+  vec3 rd = normalize(uFwd + uv.x*uTan*uRight + uv.y*uTan*uUp);
+
+  // --- object-independent from here down ---
+  vec3 col = traceAndShade(ro, rd);
+
+  // Exposure is an OBJECT-SPECIFIC parameter, not a constant to copy unchanged
+  // (pitfalls.md #10/#11) -- tune per object's brightness distribution.
+  vec3 x = col*0.85;
+  col = clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0);
+  col = pow(col, vec3(0.4545));
+
+  vec2 q = gl_FragCoord.xy/uRes;
+  col *= 0.55 + 0.45*pow(16.0*q.x*q.y*(1.0-q.x)*(1.0-q.y), 0.18);
+
+  float dither = (h21(gl_FragCoord.xy + fract(uTime*97.0)) - 0.5)/255.0*1.4;
+  col += dither;
+
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+const VERT = `attribute vec2 p; void main(){ gl_Position=vec4(p,0.0,1.0); }`;
+const FRAG_SRC = (derivExt ? "#extension GL_OES_standard_derivatives : enable\n#define HAS_DERIV\n" : "") + FRAG;
+
+function compile(type,src){
+  const s=gl.createShader(type); gl.shaderSource(s,src); gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)){ console.error(gl.getShaderInfoLog(s)); fail(); throw new Error("shader"); }
+  return s;
+}
+const prog=gl.createProgram();
+gl.attachShader(prog,compile(gl.VERTEX_SHADER,VERT));
+gl.attachShader(prog,compile(gl.FRAGMENT_SHADER,FRAG_SRC));
+gl.linkProgram(prog);
+if(!gl.getProgramParameter(prog,gl.LINK_STATUS)){ fail(); throw new Error("link"); }
+gl.useProgram(prog);
+
+const buf=gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+const loc=gl.getAttribLocation(prog,"p");
+gl.enableVertexAttribArray(loc);
+gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+
+const U={};
+["uRes","uTime","uCam","uRight","uUp","uFwd","uTan","uMaxSteps"].forEach(n=>U[n]=gl.getUniformLocation(prog,n));
+// === register any object-specific uniforms here too ===
+
+const QUAL=[{steps:160,scale:0.6},{steps:300,scale:0.8},{steps:480,scale:1.0}];
+let state={q:1,az:0.5,el:0.3,dist:9.0,tan:Math.tan(0.5*48*Math.PI/180)};
+let W=1,H=1,dpr=Math.min(window.devicePixelRatio||1,2);
+
+function resize(){
+  const s=QUAL[state.q].scale;
+  W=Math.max(2,Math.floor(window.innerWidth*dpr*s));
+  H=Math.max(2,Math.floor(window.innerHeight*dpr*s));
+  canvas.width=W; canvas.height=H;
+  canvas.style.width=window.innerWidth+"px"; canvas.style.height=window.innerHeight+"px";
+  gl.viewport(0,0,W,H);
+}
+window.addEventListener("resize",resize);
+
+function camBasis(){
+  const cy=Math.cos(state.el),sy=Math.sin(state.el),cx=Math.cos(state.az),sx=Math.sin(state.az);
+  const pos=[state.dist*cy*cx,state.dist*sy,state.dist*cy*sx];
+  let fx=-pos[0],fy=-pos[1],fz=-pos[2]; const fl=Math.hypot(fx,fy,fz); fx/=fl;fy/=fl;fz/=fl;
+  let rx=-fz,ry=0,rz=fx; const rl=Math.hypot(rx,ry,rz)||1; rx/=rl;rz/=rl;
+  const ux=ry*fz-rz*fy,uy=rz*fx-rx*fz,uz=rx*fy-ry*fx;
+  return {pos,fwd:[fx,fy,fz],right:[rx,ry,rz],up:[ux,uy,uz]};
+}
+
+let drag=false,lx=0,ly=0,lastInput=performance.now();
+function down(x,y){drag=true;lx=x;ly=y;canvas.classList.add("drag");lastInput=performance.now();}
+function move(x,y){ if(!drag)return; state.az+=(x-lx)*0.005; state.el+=(y-ly)*0.005;
+  state.el=Math.max(-1.45,Math.min(1.45,state.el)); lx=x;ly=y;lastInput=performance.now(); }
+function up(){drag=false;canvas.classList.remove("drag");}
+canvas.addEventListener("mousedown",e=>down(e.clientX,e.clientY));
+window.addEventListener("mousemove",e=>move(e.clientX,e.clientY));
+window.addEventListener("mouseup",up);
+canvas.addEventListener("touchstart",e=>{const t=e.touches[0];down(t.clientX,t.clientY);},{passive:true});
+canvas.addEventListener("touchmove",e=>{const t=e.touches[0];move(t.clientX,t.clientY);e.preventDefault();},{passive:false});
+canvas.addEventListener("touchend",up);
+canvas.addEventListener("wheel",e=>{ state.dist=Math.max(2.6,Math.min(28,state.dist*(1+Math.sign(e.deltaY)*0.08)));
+  lastInput=performance.now(); e.preventDefault(); },{passive:false});
+
+document.getElementById("quality").addEventListener("click",e=>{
+  const b=e.target.closest("button"); if(!b)return;
+  state.q=+b.dataset.q;
+  [...document.getElementById("quality").children].forEach(x=>x.setAttribute("aria-pressed",x===b?"true":"false"));
+  resize();
+});
+
+let t0=performance.now();
+resize();
+function frame(now){
+  const dt=(now-t0)/1000; t0=now;
+  if((now-lastInput)>2500) state.az+=dt*0.12;
+  const b=camBasis();
+  gl.uniform2f(U.uRes,W,H);
+  gl.uniform1f(U.uTime,now*0.001);
+  gl.uniform3fv(U.uCam,b.pos);
+  gl.uniform3fv(U.uRight,b.right);
+  gl.uniform3fv(U.uUp,b.up);
+  gl.uniform3fv(U.uFwd,b.fwd);
+  gl.uniform1f(U.uTan,state.tan);
+  gl.uniform1i(U.uMaxSteps,QUAL[state.q].steps);
+  gl.drawArrays(gl.TRIANGLES,0,3);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -1,0 +1,48 @@
+---
+const pages = [
+  { href: '/blackhole', title: 'Schwarzschild', sub: 'Real-time geodesic black hole' },
+  { href: '/nebula', title: 'Emission nebula', sub: 'Real-time volumetric shader' },
+];
+---
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>astro-experiments</title>
+  <style>
+    :root{
+      --ink:#e9e6df; --dim:#8a857c; --line:rgba(233,230,223,0.14);
+      --bg:#000; --mono:"SFMono-Regular",ui-monospace,"JetBrains Mono","Menlo",monospace;
+    }
+    *{box-sizing:border-box}
+    html,body{margin:0;min-height:100%;background:var(--bg);color:var(--ink);
+      font-family:var(--mono);-webkit-font-smoothing:antialiased;}
+    body{display:flex;align-items:center;justify-content:center;padding:8vw}
+    .wrap{max-width:640px;width:100%}
+    .eyebrow{font-size:10px;letter-spacing:.34em;text-transform:uppercase;color:var(--dim)}
+    h1{font-size:20px;font-weight:600;margin:8px 0 28px}
+    .list{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+    a.card{display:block;padding:16px 18px;text-decoration:none;color:var(--ink);
+      border-top:1px solid var(--line);transition:background .15s}
+    a.card:first-child{border-top:0}
+    a.card:hover{background:rgba(233,230,223,0.05)}
+    .title{font-size:14px;font-weight:600}
+    .sub{font-size:11px;color:var(--dim);margin-top:4px}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="eyebrow">astro-experiments</div>
+    <h1>Real-time celestial shaders</h1>
+    <div class="list">
+      {pages.map(p => (
+        <a class="card" href={p.href}>
+          <div class="title">{p.title}</div>
+          <div class="sub">{p.sub}</div>
+        </a>
+      ))}
+    </div>
+  </div>
+</body>
+</html>
