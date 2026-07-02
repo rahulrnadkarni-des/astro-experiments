@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-<title>Emission nebula — real-time volumetric shader</title>
+<title>Orion Nebula (M42) — real-time volumetric shader</title>
 <style>
   :root{
     --ink:#e9e6df; --dim:#8a857c; --line:rgba(233,230,223,0.14);
@@ -37,9 +37,9 @@
 <body>
 <canvas id="gl"></canvas>
 <div class="hud tl">
-  <div class="eyebrow">HII region · emission-absorption transfer</div>
-  <div class="title">Emission nebula</div>
-  <div class="sub">Line emission (Hα · [O III] · [S II]), not blackbody.<br>Drag to orbit · scroll to zoom.</div>
+  <div class="eyebrow">M42 · Orion Nebula · blister HII region, 1267 ly</div>
+  <div class="title">Orion Nebula</div>
+  <div class="sub">The Trapezium (4 O/B stars, θ¹ Ori C dominant) ionizing a concave cavity blistered into a molecular cloud. Hα (red/pink) dominates; [O III] (blue-white) only very close to the core. Fish's Mouth dust bay, Bright Bar, and M43 included. Line emission, not blackbody.<br>Drag to orbit · scroll to zoom.</div>
 </div>
 <div class="hud panel">
   <div class="row">
@@ -128,11 +128,23 @@ const vec3 C_HA   = vec3(1.00, 0.04, 0.05);  // Hα  656.3 nm  -- pure saturated
 const vec3 C_OIII = vec3(0.04, 0.95, 0.58);  // [O III] 500.7 nm -- vivid teal
 const vec3 C_SII  = vec3(0.94, 0.03, 0.04);  // [S II] 671.6 nm  -- deep red (≈Hα hue, slightly deeper)
 
-// Three embedded ionizing stars (hot young O/B). They both LIGHT the gas
-// (set the local ionization parameter) and appear as bright cores.
-const vec3 STAR0 = vec3( 0.4,  0.3,  0.1);
-const vec3 STAR1 = vec3( 2.0,  0.6, -0.9);
-const vec3 STAR2 = vec3(-1.7, -0.6,  1.1);
+// The Trapezium: 4 O/B stars in a tight quadrilateral (real stars are
+// within ~1.5 ly of each other -- small compared to the ~25 ly nebula, so
+// clustered tightly here relative to NEB_R). theta1 Ori C (O6, ~40,000K) is
+// by far the dominant ionizing source (~3-4x the UV flux of the next
+// brightest) and sits closest to the near/observer-facing side of the
+// cavity, which is why the brightest/bluest zone centers near it rather
+// than at the quad's centroid.
+const vec3 TRAP_C = vec3( 0.62,  0.34,  0.10);  // theta1 Ori C -- dominant, biased toward camera
+const vec3 TRAP_A = vec3(-0.05,  0.52, -0.30);  // theta1 Ori A
+const vec3 TRAP_B = vec3( 0.20, -0.22, -0.42);  // theta1 Ori B
+const vec3 TRAP_D = vec3(-0.30, -0.02,  0.24);  // theta1 Ori D
+
+// M43 (De Mairan's Nebula): a separate, smaller, dimmer satellite glow
+// north across a dark dust lane from the main nebula, lit by its own
+// single star -- structurally distinct from the Trapezium's cloud, not a
+// blended extension of it.
+const vec3 STAR_M43 = vec3(-3.9, 2.6, -2.7);
 
 // Large-scale cloud shape: overlapping lobes, steepened so real density
 // decays to ~0 WELL inside NEB_R (otherwise the march-bound sphere clips
@@ -142,28 +154,97 @@ const vec3 STAR2 = vec3(-1.7, -0.6,  1.1);
 // insurance so the bounding sphere can never itself become a visible edge.
 float envelope(vec3 p){
   float r = length(p);
-  float e = exp(-dot(p, p)*0.10);
-  vec3 a=p-vec3( 2.2, 0.6,-1.0); e += 0.85*exp(-dot(a,a)*0.15);
-  vec3 b=p-vec3(-2.0,-0.8, 1.2); e += 0.75*exp(-dot(b,b)*0.17);
-  vec3 c=p-vec3( 0.2, 1.6, 0.4); e += 0.55*exp(-dot(c,c)*0.19);
+  // Anisotropic stretch: real Orion is an irregular elongated fan/wing
+  // (moth-like) silhouette, not a round blob -- scaling the primary term
+  // anisotropically before the Gaussian stretches the cloud along one
+  // axis instead of decaying equally in all directions.
+  vec3 ps = p * vec3(1.3, 0.8, 0.42);
+  float e = exp(-dot(ps, ps)*0.075);
+  vec3 a=p-vec3( 3.4, 1.0,-3.1); e += 1.0*exp(-dot(a,a)*0.10);
+  vec3 b=p-vec3(-2.6,-1.2, 2.1); e += 0.5*exp(-dot(b,b)*0.17);
+  vec3 c=p-vec3( 0.7, 2.4, 1.5); e += 0.4*exp(-dot(c,c)*0.21);
+  vec3 wing=p-vec3(-3.8, 0.6,-4.1); e += 0.75*exp(-dot(wing,wing)*0.085); // far wing lobe, extends the fan
   e *= 0.45 + 1.05*fbm3(p*0.34 + 5.0);              // ragged, non-spherical
   e *= smoothstep(NEB_R, NEB_R-2.6, r);             // insurance window
   return clamp(e, 0.0, 1.0);
 }
 
+// M43: a separate, smaller, self-contained lobe -- a real gap of low
+// density should exist between it and the main cloud, so its Gaussian is
+// tight and doesn't overlap the main envelope's lobes above.
+float envelopeM43(vec3 p){
+  vec3 q = p - STAR_M43*0.98;
+  float d2 = dot(q,q);
+  // Cheap early-out: the Gaussian is already negligible past this radius,
+  // so skip the fbm3 call (expensive: 5 octaves of 3D noise) everywhere
+  // except the small M43 region itself, instead of paying for it at every
+  // march step across the whole volume.
+  if(d2>16.0) return 0.0;
+  float e = exp(-d2*0.42);
+  e *= 0.55 + 1.0*fbm3(q*0.5 + 21.0);
+  return clamp(e*1.3, 0.0, 1.0) * smoothstep(2.9, 0.0, sqrt(d2));
+}
+
 // Density field. Returns gas density; writes dust (cold, absorbing, ~non-emitting).
 // Domain-warped fbm gives filaments; a slow BOUNDED sinusoidal advection
 // animates it without the unbounded-winding bug (pitfalls.md #7).
-float densAt(vec3 p, out float dust){
+// Fixed world-space "toward camera / cavity opening" direction, matching
+// the default view -- used only to give the blister-cavity depth cues
+// (front veil / back wall) a consistent sense of "near" vs "far". This is
+// necessarily a simplification (the real geometry doesn't move with a
+// free-orbiting camera) but is what the plan calls out as an accepted
+// limitation of fixed-position depth features.
+const vec3 NEB_NEAR_DIR = vec3(0.83, 0.29, 0.45);
+
+float densAt(vec3 p, out float dust, out float envOut){
   vec3 drift = 0.18*vec3(sin(uTime*0.05), sin(uTime*0.043+1.7), sin(uTime*0.037+3.1));
   vec3 pw = p + drift;
   vec3 warp = vec3(fbm3(pw*0.55+3.1), fbm3(pw*0.55+7.7), fbm3(pw*0.55+12.9));
   vec3 q = pw + 0.9*(warp-0.5);
   float env = envelope(p);
+  float envM43 = envelopeM43(p);
+  envOut = max(env, envM43);
   float base = fbm3(q*0.95);
   float gas  = smoothstep(0.46, 0.92, base) * env;
   float dv   = fbm3(q*0.62 + 40.0);
   dust = smoothstep(0.56, 0.86, dv) * env;   // dark dust lanes
+
+  // M43: same domain-warped texture, phase-shifted so it isn't a literal
+  // copy, gated by its own separate, smaller envelope. envM43 is an exact
+  // 0.0 almost everywhere (envelopeM43's own early-out), so this skips 2
+  // more fbm3 calls across the whole volume except right at M43 itself.
+  if(envM43>0.0){
+    float gasM43 = smoothstep(0.46, 0.92, fbm3(q*0.95 + 31.0)) * envM43;
+    gas = clamp(gas + gasM43, 0.0, 1.0);
+    dust = clamp(dust + smoothstep(0.56, 0.86, fbm3(q*0.62 + 71.0))*envM43*0.6, 0.0, 1.0);
+  }
+
+  // "Fish's Mouth" / Sinus Magnus: a dark parabolic dust bay just N/E of
+  // the Trapezium -- a localized, shaped region that masks local emission
+  // and boosts extinction, reusing the existing absorption term rather
+  // than needing any march-loop change.
+  vec3 bay = (p - vec3(1.05, 1.30, -0.60)) * vec3(1.0, 0.85, 1.6); // elongated, parabolic wedge, not circular
+  float bayMask = exp(-dot(bay,bay)*0.55);
+  gas *= (1.0 - 0.96*bayMask);
+  dust = clamp(dust + 1.8*bayMask, 0.0, 1.0);
+
+  // Bright Bar: a thin ridge of locally elevated density SE of the
+  // Trapezium, oriented to read as a bright ionization-front wall seen
+  // edge-on from the default camera angle.
+  vec3 ridgeCenter = vec3(-0.9, -1.65, 0.9);
+  vec3 ridgeNormal = normalize(vec3(0.35, 1.0, -0.28));
+  float ridgeDist = dot(p - ridgeCenter, ridgeNormal);
+  float ridgeMask = exp(-ridgeDist*ridgeDist*2.6) * smoothstep(3.4, 0.0, length(p-ridgeCenter));
+  gas = clamp(max(gas, ridgeMask*1.15*env), 0.0, 1.0);
+
+  // Depth/parallax: the nebula is a concave blister cavity opening toward
+  // Earth, not a flat billboard -- bias dust higher on the far/back side
+  // and add a thin foreground veil on the near side, both gated by env so
+  // they stay confined to the cloud's silhouette.
+  float nearness = 0.5 + 0.5*dot(normalize(p + 1e-4), NEB_NEAR_DIR);
+  dust = clamp(dust + (1.0-nearness)*0.16*env, 0.0, 1.0);       // back wall, dustier
+  dust = clamp(dust + smoothstep(0.4,1.0,nearness)*0.08*env, 0.0, 1.0); // thin foreground veil
+
   return gas;
 }
 
@@ -173,9 +254,13 @@ float densAt(vec3 p, out float dust){
 float ionization(vec3 p, float gas){
   float u = 0.0;
   vec3 d;
-  d = p-STAR0; u += 1.6/(1.0+0.9*dot(d,d));
-  d = p-STAR1; u += 1.1/(1.0+0.9*dot(d,d));
-  d = p-STAR2; u += 1.0/(1.0+0.9*dot(d,d));
+  // theta1 Ori C is ~3-4x the ionizing UV flux of the next brightest
+  // Trapezium star -- weighted clearly dominant rather than comparable.
+  d = p-TRAP_C; u += 3.2/(1.0+0.9*dot(d,d));
+  d = p-TRAP_A; u += 0.85/(1.0+0.9*dot(d,d));
+  d = p-TRAP_B; u += 0.75/(1.0+0.9*dot(d,d));
+  d = p-TRAP_D; u += 0.70/(1.0+0.9*dot(d,d));
+  d = p-STAR_M43; u += 0.55/(1.0+0.9*dot(d,d));
   u = u/(1.0+u);                                   // soft-normalize to [0,1)
   u *= (0.45 + 0.55*(1.0 - clamp(gas*1.6,0.0,1.0))); // self-shielding
   return clamp(u, 0.0, 1.0);
@@ -187,12 +272,17 @@ float ionization(vec3 p, float gas){
 // Previous version had all four lines non-zero across overlapping ranges,
 // mixing teal+red+cyan+deep-red into a muddy neutral at midrange.
 vec3 emissionColor(float u){
-  // [O III]: high-ion core, near the ionizing stars
-  float iOIII = smoothstep(0.60, 0.88, u);
-  // Hα: recombination shell, cleanly separated from [O III] above and [S II] below
-  float iHa   = smoothstep(0.24, 0.48, u) * (1.0 - smoothstep(0.58, 0.78, u));
+  // [O III]: high-ion core, ONLY very close to theta1 Ori C -- real Orion's
+  // blue-white zone is a small fraction of the nebula's total extent, with
+  // Ha dominating the great majority of the area. Narrowed from the
+  // earlier generic build's 0.60-0.88 so it only fires at high u (i.e.
+  // only near the dominant star), not across a broad mid-range band.
+  float iOIII = smoothstep(0.72, 0.92, u);
+  // Ha: recombination shell -- widened so it covers most of the mid-to-low
+  // ionization volume, matching real Orion's pink/red-dominant look.
+  float iHa   = smoothstep(0.18, 0.40, u) * (1.0 - smoothstep(0.68, 0.85, u));
   // [S II]: outer photodissociation front -- barely overlaps Hα
-  float iSII  = smoothstep(0.04, 0.22, u) * (1.0 - smoothstep(0.19, 0.34, u));
+  float iSII  = smoothstep(0.03, 0.19, u) * (1.0 - smoothstep(0.16, 0.28, u));
 
   if(uPalette==1){
     // Hubble SHO: [S II]->R, Hα->G, [O III]->B.
@@ -253,8 +343,8 @@ void main(){
       if(t>tFar) break;
       vec3 p = pos + dir*t;
 
-      float dust;
-      float gas = densAt(p, dust);
+      float dust, env;
+      float gas = densAt(p, dust, env);
 
       // --- radiative transfer: emit then absorb, continuous (pitfalls.md #5) ---
       // Emissivity ~ density^2 (recombination is a two-body process).
@@ -264,12 +354,27 @@ void main(){
 
       // Embedded stars: bright cores, inverse-square glow, occluded by any
       // foreground dust because they accumulate under the same transmittance.
+      // Gated by envelope(): a 1/(1+k*d^2) falloff has a long tail whose
+      // volumetric integral never really vanishes, so without this gate the
+      // glow accumulates over the whole march path through otherwise-empty
+      // gas -- since trans stays ~1 there (nothing to absorb it) -- and
+      // shows up as a big grayish-white haze filling the whole bounding
+      // sphere, well past the actual cloud silhouette. envelope() is the
+      // same shape that already bounds the rest of the nebula, so gating
+      // with it confines the corona to the cloud's organic silhouette
+      // instead of leaking into the surrounding vacuum.
+      // theta1 Ori C's core gets the slowest falloff (lowest coefficient)
+      // of the four -- consistent with it being ~40 Msun and by far the
+      // most luminous, its glow should read larger/brighter than its
+      // three B-type neighbors, not merely equal cores at different spots.
       vec3 sglow = vec3(0.0);
       vec3 d;
-      d=p-STAR0; sglow += blackbodyApprox(1.5)/(1.0+42.0*dot(d,d));
-      d=p-STAR1; sglow += blackbodyApprox(1.45)/(1.0+48.0*dot(d,d));
-      d=p-STAR2; sglow += blackbodyApprox(1.4)/(1.0+52.0*dot(d,d));
-      ecol += sglow*7.0;
+      d=p-TRAP_C; sglow += blackbodyApprox(1.5)/(1.0+26.0*dot(d,d));
+      d=p-TRAP_A; sglow += blackbodyApprox(1.42)/(1.0+50.0*dot(d,d));
+      d=p-TRAP_B; sglow += blackbodyApprox(1.4)/(1.0+52.0*dot(d,d));
+      d=p-TRAP_D; sglow += blackbodyApprox(1.42)/(1.0+50.0*dot(d,d));
+      d=p-STAR_M43; sglow += blackbodyApprox(1.4)/(1.0+34.0*dot(d,d));
+      ecol += sglow*7.0*env;
 
       // Optical depth this step: gas + dust both absorb; dust dominates.
       float dtau = (gas*0.9 + dust*3.4) * dt;

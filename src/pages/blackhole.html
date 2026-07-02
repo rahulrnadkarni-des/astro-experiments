@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-<title>Schwarzschild — real-time geodesic black hole</title>
+<title>M87* — real-time raymarched black hole (EHT)</title>
 <style>
   :root{
     --ink:#e9e6df;
@@ -73,9 +73,9 @@
 <canvas id="gl"></canvas>
 
 <div class="hud tl">
-  <div class="eyebrow">Schwarzschild geometry · r<sub>s</sub> = 1</div>
-  <div class="title">Real-time <b>geodesic</b> black hole</div>
-  <div class="sub">Each pixel integrates a curved null geodesic through the metric — light bends, so what you see behind the hole is lensed around it. Drag to orbit · scroll to zoom.</div>
+  <div class="eyebrow">M87* · Virgo A · 6.5×10⁹ M☉ · a*≈0.9</div>
+  <div class="title">Real-time <b>M87*</b>, the first black hole ever imaged</div>
+  <div class="sub">16.8 Mpc away, imaged by the Event Horizon Telescope (2019, 2023 PRIMO reprocessing). A turbulent, radiatively-inefficient plasma torus (RIAF) around a fast-spinning Kerr hole — spin here is visualized via inclination, Doppler beaming and disk turbulence, not literal frame-dragging geodesics. Colors are a false-color 230GHz radio-brightness convention, not true visible light. No jet shown — it's a separate, far larger-scale structure. Drag to orbit · scroll to zoom.</div>
 </div>
 
 <div class="hud tr">
@@ -103,7 +103,7 @@
   </div>
   <div class="row">
     <span class="lab">Inclination</span>
-    <span class="val" id="inclVal">9°</span>
+    <span class="val" id="inclVal">25°</span>
   </div>
   <div class="row">
     <span class="toggle" id="spinToggle">Auto-orbit · <b id="spinState">on</b></span>
@@ -140,6 +140,14 @@ const derivExt = gl.getExtension("OES_standard_derivatives");
        a = -1.5 · h² · x / r⁵      with  h² = |x × v|²  (conserved).
    This gives the correct photon sphere at r = 1.5 and full GR light bending,
    unlike a fake space-warp. Velocity-Verlet, adaptive step.
+
+   Target object: M87* (a*~0.9). Faithfully rendering that spin needs true
+   Kerr geodesics (frame-dragging breaks the fixed-orbital-plane assumption
+   this integrator relies on) -- a substantially larger, riskier rewrite.
+   By deliberate choice this build stays Schwarzschild and instead sells
+   "fast, near-face-on M87*" through camera inclination, Doppler beaming,
+   and a turbulent thick-disk (RIAF) texture. Spin is visually implied here,
+   not physically simulated.
 --------------------------------------------------------------------------- */
 const FRAG = `
 precision highp float;
@@ -159,10 +167,12 @@ const float R_S    = 1.0;     // event horizon (Schwarzschild radius)
 const float DISK_I = 3.0;     // ISCO -- innermost stable circular orbit
                               // for a non-spinning Schwarzschild hole.
                               // Matter cannot stably orbit closer than this.
-const float DISK_O = 11.0;    // outer disk edge -- pushed wider so the
-                              // lensed image of the disk's far side wraps
-                              // visibly over and under the shadow, which is
-                              // the iconic black-hole silhouette.
+const float DISK_O = 7.0;     // outer disk edge. M87*'s accretion flow is a
+                              // RIAF (radiatively inefficient accretion
+                              // flow) -- a compact, geometrically thick
+                              // turbulent torus, not a wide thin sheet --
+                              // so this is pulled in from the earlier
+                              // generic build's 11.0.
 const float ESCAPE = 56.0;
 const int   HARD   = 600;     // compile-time loop ceiling
 
@@ -345,7 +355,23 @@ void main(){
         float band = fbmAA(swirl*1.7 + 4.0);
         float density=smoothstep(0.15,0.92,tex)*(0.5+0.5*band);
 
-        float radial=pow(1.0-tn,1.4)*smoothstep(0.0,0.10,tn)*smoothstep(1.0,0.78,tn);
+        // RIAF hot spots: M87*'s flow is a radiatively-inefficient,
+        // magnetically turbulent (MRI) plasma -- its defining visual
+        // signature is filamentary clumps, not a smooth two-armed spiral.
+        // A second, independently-advected fbmAA layer (drift bounded via
+        // satTime, same pattern as tSat above) breaks the spiral into
+        // patchy hot/dark clumps that drift at their own rate.
+        float clumpDrift = satTime(uTime, 22.0);
+        vec2 clumpP = rp*mix(1.7,3.4,tn) + vec2(clumpDrift*0.7, -clumpDrift*0.5);
+        float clump = fbmAA(clumpP + 9.0);
+        float hotspot = 0.55 + 1.15*smoothstep(0.35,0.85,clump);
+        density *= hotspot;
+
+        // RIAF brightness profile is flatter/more extended than an
+        // efficient thin (Novikov-Thorne) disk -- radiatively inefficient
+        // flows don't have a sharp emission peak right at the inner edge,
+        // so the falloff exponent is softened from the original 1.4.
+        float radial=pow(1.0-tn,0.8)*smoothstep(0.0,0.10,tn)*smoothstep(1.0,0.78,tn);
         float emis=radial*density;
 
         // relativistic doppler beaming from orbital motion
@@ -366,7 +392,13 @@ void main(){
         // crisp/thin; far out (large dt, where a single sample per step
         // could never resolve a thin sheet anyway) it widens just enough
         // to stay alias-free, trading a touch of softness for no grid.
-        float kBand=min(40.0, 1.0/((dt*0.85)*(dt*0.85)+1e-4));
+        // THICK scales this minimum-safe width down further (widening the
+        // Gaussian) -- safe to do since the dt-based cap above is already
+        // an upper bound on kBand (a floor on width); this only ever makes
+        // the disk wider, never narrower than what dt can resolve. M87*'s
+        // RIAF is a geometrically thick torus, not a razor-thin sheet.
+        const float THICK = 0.22;
+        float kBand=min(40.0, 1.0/((dt*0.85)*(dt*0.85)+1e-4)) * THICK;
         float yProfile=exp(-pos.y*pos.y*kBand);
 
         // wnorm integrates to a constant (sqrt(pi)) regardless of kBand,
@@ -474,7 +506,15 @@ const U={};
 
 /* ---------------- camera + state ---------------- */
 const QUAL=[ {steps:160,scale:0.6}, {steps:300,scale:0.8}, {steps:480,scale:1.0} ];
-let state={ q:1, az:0.5, el:9*Math.PI/180, dist:9.0, autoOrbit:true,
+// el is camera elevation above the disk plane (el=90deg looks straight
+// down the disk normal/face-on, el=0 sits in-plane/edge-on) -- the inverse
+// of the usual "inclination" convention (i=0 face-on, i=90 edge-on), so
+// el = 90deg - i. M87*'s real inclination is ~17-30deg from face-on, i.e.
+// el ~ 60-73deg -- a near-face-on view, not the near-edge-on 9deg the
+// generic build used (which was posed edge-on, Interstellar-style, to
+// show the disk wrapping over/under the shadow).
+const INCL_DEG = 25; // M87*'s estimated inclination from face-on
+let state={ q:1, az:0.5, el:(90-INCL_DEG)*Math.PI/180, dist:9.0, autoOrbit:true,
             disk:1, doppler:1, tan:Math.tan(0.5*48*Math.PI/180) };
 
 let W=1,H=1, dpr=Math.min(window.devicePixelRatio||1, 2);
@@ -571,7 +611,9 @@ function frame(now){
     fpsEl.textContent=Math.round(frames*1000/(now-fpsT));
     frames=0; fpsT=now;
     stepsEl.textContent=QUAL[state.q].steps;
-    inclEl.textContent=Math.round(state.el*180/Math.PI)+"°";
+    // displayed as astronomical inclination (0=face-on, 90=edge-on),
+    // i.e. the complement of the camera elevation el used internally
+    inclEl.textContent=Math.round(90-state.el*180/Math.PI)+"°";
     rEl.textContent="r "+state.dist.toFixed(1);
   }
   requestAnimationFrame(frame);
