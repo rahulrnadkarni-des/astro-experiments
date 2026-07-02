@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Crab Pulsar (PSR B0531+21) — real-time raymarched shader</title>
+<style>
+  :root{
+    --ink:#e9e6df; --dim:#8a857c; --line:rgba(233,230,223,0.14);
+    --accent:#7fb0ff; /* pick a color matching this object's character */
+    --bg:#000; --mono:"SFMono-Regular",ui-monospace,"JetBrains Mono","Menlo",monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);overflow:hidden;color:var(--ink);
+    font-family:var(--mono);-webkit-font-smoothing:antialiased;}
+  #gl{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+  #gl.drag{cursor:grabbing}
+  .hud{position:fixed;pointer-events:none;z-index:10}
+  .tl{top:18px;left:20px;max-width:60vw}
+  .eyebrow{font-size:10px;letter-spacing:.34em;text-transform:uppercase;color:var(--dim)}
+  .title{font-size:15px;letter-spacing:.02em;margin-top:6px;font-weight:600}
+  .sub{font-size:11px;line-height:1.55;color:var(--dim);margin-top:8px;max-width:36ch}
+  .panel{bottom:18px;left:20px;pointer-events:auto;border:1px solid var(--line);border-radius:10px;
+    padding:12px 13px 13px;background:rgba(8,8,9,0.42);backdrop-filter:blur(9px) saturate(1.1);
+    -webkit-backdrop-filter:blur(9px) saturate(1.1);min-width:200px}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:14px;margin:7px 0}
+  .lab{font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:var(--dim)}
+  .seg{display:flex;border:1px solid var(--line);border-radius:7px;overflow:hidden}
+  .seg button{appearance:none;border:0;background:transparent;color:var(--dim);font:inherit;
+    font-size:10px;letter-spacing:.1em;text-transform:uppercase;padding:5px 9px;cursor:pointer}
+  .seg button+button{border-left:1px solid var(--line)}
+  .seg button[aria-pressed="true"]{background:var(--accent);color:#0a0e14}
+  .err{position:fixed;inset:0;display:none;place-items:center;padding:8vw;text-align:center;
+    z-index:30;background:#000;color:var(--ink);font-family:var(--mono);font-size:13px}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div class="hud tl">
+  <div class="eyebrow">PSR B0531+21 · Crab Pulsar · SN 1054 remnant, 6500 ly</div>
+  <div class="title">Crab Pulsar</div>
+  <div class="sub">~1.4 M☉ neutron star, R≈11km, spin period 33.39ms. The equatorial synchrotron torus + asymmetric jets + outward-streaming wisps (blue-white) match real Chandra X-ray imaging of the pulsar wind nebula, shown at a compressed scale for visibility. A pulsar is an unresolved point source, so the magnetic-pole beam isn't drawn as a visible cone — instead the star itself flashes as each pole sweeps past, the real observed "lighthouse" signature. Surface texture is a stylized artist's impression — no telescope resolves it. SN 1054's much larger ejecta shell is out of scope here. Scroll out to see the full structure.</div>
+</div>
+<div class="hud panel">
+  <div class="row">
+    <span class="lab">Integration</span>
+    <div class="seg" id="quality">
+      <button data-q="0">Low</button><button data-q="1" aria-pressed="true">Med</button><button data-q="2">High</button>
+    </div>
+  </div>
+  <div class="row">
+    <span class="lab">Spin rate (stylized)</span>
+    <input id="spin" type="range" min="0.4" max="6.0" step="0.05" value="2.4" style="width:118px">
+  </div>
+</div>
+<div class="err" id="err">This needs WebGL with high-precision floats, which your browser/GPU didn't provide.</div>
+
+<script>
+"use strict";
+const canvas = document.getElementById("gl");
+const gl = canvas.getContext("webgl", {antialias:false, depth:false, stencil:false,
+  preserveDrawingBuffer:false, powerPreference:"high-performance"}) || canvas.getContext("experimental-webgl");
+function fail(){ document.getElementById("err").style.display="grid"; }
+if(!gl){ fail(); throw new Error("no webgl"); }
+
+const hp = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT);
+if(!hp || hp.precision < 23){ fail(); throw new Error("no highp"); }
+
+// Used by fbmAA() to band-limit procedural noise and avoid aliasing under
+// magnification (lensing compression, perspective foreshortening). Near-
+// universally supported; fbmAA degrades gracefully without it.
+const derivExt = gl.getExtension("OES_standard_derivatives");
+
+const FRAG = `
+precision highp float;
+
+uniform vec2  uRes;
+uniform float uTime;
+uniform vec3  uCam, uRight, uUp, uFwd;
+uniform float uTan;
+uniform int   uMaxSteps;
+uniform float uSpinRate; // pulsar spin, radians/sec -- controls beam sweep period
+
+const float R_OBJECT = 2.2;   // physical surface radius, in units where the
+                               // Schwarzschild radius r_s=1. Compactness
+                               // r_s/R = 1/2.2 ~ 0.45, the real range for a
+                               // neutron star -- this is what makes the
+                               // lensing visible (you genuinely see more
+                               // than half the surface) without an exterior
+                               // photon sphere (that would need R<1.5, which
+                               // would mean the star is inside its own
+                               // photon orbit -- not physical for a star
+                               // with a solid surface).
+const float ESCAPE    = 140.0; // pushed out from 56 so the much larger
+                               // torus/jet/wisp structure below has room
+                               // to sit inside the march volume
+const int   HARD      = 600;  // compile-time loop ceiling (see pitfalls.md #1)
+
+// --- Pulsar-wind-nebula structure (the real, Chandra/HST-imaged iconic
+// feature) ---
+// SPIN_AXIS is FIXED (does not precess) -- unlike magAxis() below, which
+// is the magnetic dipole axis and DOES precess. The torus/jets are real
+// structures anchored to the star's rotation, not the sweeping magnetic
+// beam, so they need their own non-precessing axis reference. Pre-
+// normalized literal (normalize() of a non-literal isn't guaranteed
+// foldable as a GLSL ES 1.00 const-expression): normalize(0.25,1.0,0.1).
+const vec3 SPIN_AXIS = vec3(0.2414, 0.9656, 0.0966);
+// Real inner-ring radius is ~0.4 ly vs an ~11km star -- a ~4e11:1 ratio,
+// unrenderable at any legible framing. TORUS_R/TORUS_TUBE below are a
+// deliberate artistic compression (still vastly larger than R_OBJECT,
+// just not by the full real factor), not a literal scale figure.
+const float TORUS_R    = 20.0;  // ring centerline radius
+const float TORUS_TUBE = 3.2;   // tube (cross-section) radius
+const int   N_WISPS    = 6;     // moving wisp count
+const vec3  PWN_COLOR  = vec3(0.55, 0.78, 1.05); // synchrotron blue-white,
+                               // matches the real Chandra torus/jet color
+
+// ---------- hashing / noise ----------
+float h21(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
+float noise2(vec2 p){
+  vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  float a=h21(i), b=h21(i+vec2(1,0)), c=h21(i+vec2(0,1)), d=h21(i+vec2(1,1));
+  return mix(mix(a,b,f.x), mix(c,d,f.x), f.y);
+}
+float fbm(vec2 p){ float s=0.0,a=0.5; for(int i=0;i<5;i++){ s+=a*noise2(p); p=p*2.02+11.3; a*=0.5; } return s; }
+
+// Band-limited fbm -- see references/shader-pitfalls.md #2. Use this for
+// any procedural texture near the object, NOT plain fbm, or it will alias
+// under lensing/foreshortening.
+float fbmAA(vec2 p){
+  float s=0.0, a=0.5;
+#ifdef HAS_DERIV
+  float fw=length(fwidth(p))+1e-4;
+#endif
+  for(int i=0;i<5;i++){
+#ifdef HAS_DERIV
+    float atten=clamp(2.2-fw,0.0,1.0);
+    s+=a*noise2(p)*atten; fw*=2.02;
+#else
+    s+=a*noise2(p);
+#endif
+    p=p*2.02+11.3; a*=0.5;
+  }
+  return s;
+}
+
+// tanh(x/k)*k without relying on tanh(), which doesn't exist in GLSL ES
+// 1.00/WebGL1 (see pitfalls.md #1). Use this to saturate any time-driven
+// rotation/winding rate -- see pitfalls.md #7.
+float satTime(float x, float k){ float e=exp(-2.0*x/k); return k*(1.0-e)/(1.0+e); }
+
+// Universal blackbody-ish ramp -- see references/phenomena-physics.md.
+// t is a normalized temperature you calibrate per object (0..1.6).
+vec3 blackbody(float t){
+  t=clamp(t,0.0,1.6);
+  vec3 ember=vec3(0.95,0.30,0.07), amber=vec3(1.00,0.62,0.22),
+       white=vec3(1.00,0.95,0.82), blue=vec3(0.74,0.82,1.05);
+  vec3 c=mix(ember,amber,smoothstep(0.0,0.40,t));
+  c=mix(c,white,smoothstep(0.38,0.85,t));
+  c=mix(c,blue ,smoothstep(0.95,1.55,t));
+  return c;
+}
+
+// Triplanar fbmAA sample on a unit sphere normal: blends the noise field
+// sampled from all three axis-aligned planes, weighted by how well each
+// plane faces the normal. A single planar projection (e.g. n.xz) pinches
+// to a point at its poles, stretching the noise into a visible seam/vortex
+// there; triplanar blending has no such singularity anywhere on the sphere.
+float triGran(vec3 n, float freq, float t){
+  vec3 w=abs(n); w/=(w.x+w.y+w.z+1e-4);
+  float a=fbmAA(n.yz*freq+t), b=fbmAA(n.zx*freq+t+5.0), c=fbmAA(n.xy*freq+t+11.0);
+  return a*w.x+b*w.y+c*w.z;
+}
+
+// Real Schwarzschild null-geodesic reduction (see phenomena-physics.md),
+// not a tunable inverse-square fake -- this gives correct GR deflection at
+// every impact parameter, which is what makes seeing >50% of the surface
+// (h2 = conserved angular momentum^2) look physically right rather than
+// just "bent some amount."
+vec3 fieldAccel(vec3 pos, float h2){
+  return -1.5*h2*pos/pow(dot(pos,pos),2.5);
+}
+
+// Magnetic dipole axis: tilted from the (fixed) SPIN_AXIS by a fixed
+// obliquity angle, precessing around SPIN_AXIS as the star rotates. This --
+// not a static glowing cone -- is what makes it a pulsar: the beam
+// direction genuinely sweeps through space at the spin period.
+const float OBLIQUITY = 0.87; // radians (~50deg), misalignment between
+                               // magnetic and spin axis -- literature
+                               // estimates for the Crab cluster ~45-60deg
+// Takes SPIN_AXIS's own in-plane basis (bU, bV) rather than assuming the
+// spin axis is world +Y -- SPIN_AXIS is actually tilted ~15deg off Y (see
+// its definition above), so precessing around raw Y here would rotate the
+// magnetic axis around the wrong axis entirely, silently mislocating both
+// the pulse direction and the surface polar hot-cap that shares this axis.
+vec3 magAxis(float t, vec3 spinAxis, vec3 bU, vec3 bV){
+  float phase = uSpinRate*t;
+  return normalize(spinAxis*cos(OBLIQUITY) + sin(OBLIQUITY)*(cos(phase)*bU + sin(phase)*bV));
+}
+
+// procedural starfield for escaped rays
+vec3 background(vec3 d){
+  d=normalize(d);
+  vec3 col=vec3(0.012,0.013,0.02);
+  for(int L=0;L<3;L++){
+    float sc=46.0+float(L)*70.0;
+    vec3 g=d*sc, id=floor(g), f=fract(g)-0.5;
+    float rnd=h21(id.xy+id.z*19.7+float(L));
+    if(rnd>0.965){
+      float b=smoothstep(0.16,0.0,length(f.xy));
+      col += vec3(0.9,0.92,1.0)*b*b*(rnd-0.965)*32.0;
+    }
+  }
+  return col;
+}
+
+void main(){
+  vec2 uv=(gl_FragCoord.xy*2.0-uRes)/uRes.y;
+  vec3 pos=uCam;
+  vec3 dir=normalize(uFwd + uv.x*uTan*uRight + uv.y*uTan*uUp);
+
+  vec3 hv=cross(pos,dir);
+  float h2=dot(hv,hv); // conserved angular-momentum-squared, if relevant
+
+  vec3 accCol=vec3(0.0);
+  float alpha=0.0;
+  bool absorbed=false;
+  vec3 acc=fieldAccel(pos,h2);
+
+  // In-plane basis for the (fixed) spin axis -- computed once, not per
+  // step. vec3(1,0,0) is safely non-parallel to SPIN_AXIS (x=0.24), so
+  // this cross product never degenerates.
+  vec3 basisU = normalize(cross(SPIN_AXIS, vec3(1.0,0.0,0.0)));
+  vec3 basisV = cross(SPIN_AXIS, basisU);
+
+  for(int i=0;i<HARD;i++){
+    if(i>=uMaxSteps) break;
+    float r=length(pos);
+    if(r<R_OBJECT){ absorbed=true; break; }
+    if(r>ESCAPE) break;
+
+    // Adaptive step, SMOOTH in r -- never a hard branch (pitfalls.md #6).
+    float fineStep=clamp(0.04*r,0.012,0.2), coarseStep=clamp(0.10*r,0.018,1.0);
+    float dt=mix(fineStep,coarseStep,smoothstep(3.0,5.0,r));
+
+    vec3 nPos=pos+dir*dt+0.5*acc*dt*dt;
+    vec3 nAcc=fieldAccel(nPos,h2);
+    vec3 nDir=dir+0.5*(acc+nAcc)*dt;
+
+    // ==========================================================
+    // Pulsar wind nebula -- the real, Chandra/HST-imaged iconic feature.
+    // NOT a simple lighthouse cone: a tilted equatorial TORUS of
+    // synchrotron plasma anchored to the (fixed) spin axis, plus
+    // asymmetric bipolar JETS along that same axis, plus moving "wisps"
+    // streaming outward from the inner torus edge. See SPIN_AXIS/TORUS_R
+    // comments above for the scale-compression note.
+    // ==========================================================
+    float torusH = dot(pos, SPIN_AXIS);
+    vec3  torusPerp = pos - torusH*SPIN_AXIS;
+    float torusR = length(torusPerp);
+    float dR = torusR - TORUS_R;
+    float torusNear2 = dR*dR + torusH*torusH;
+    float torusGate = TORUS_TUBE*3.0;
+
+    // Cheap squared-distance reject before any fbmAA call: most of the
+    // march (near the star, or far past the structure) is nowhere near
+    // the ring, so this skips the expensive knot-texture noise entirely
+    // except in the small shell of space actually near the torus.
+    if(torusNear2 < torusGate*torusGate){
+      // ~20-24 discrete flickering knots, real per Chandra imaging (not a
+      // smooth uniform ring). Sampled via the ring's own unit tangent
+      // vector -- never a raw wrapping angle (same convention as
+      // blackhole.html's disk swirl) -- so there's no seam and no
+      // unbounded winding.
+      vec2 ringVec = vec2(dot(torusPerp,basisU), dot(torusPerp,basisV))/max(torusR,1e-3);
+      float knotTex = fbmAA(ringVec*3.8 + vec2(torusH*0.35, -satTime(uTime,26.0)*1.1));
+      float knotBright = 0.22 + 1.3*smoothstep(0.42,0.74,knotTex);
+
+      float torusProfile = exp(-(dR*dR/(TORUS_TUBE*TORUS_TUBE) + torusH*torusH/(TORUS_TUBE*TORUS_TUBE*0.55)));
+      float torusI = torusProfile*knotBright;
+
+      accCol += (1.0-alpha)*PWN_COLOR*torusI*dt*0.22;
+      alpha  += (1.0-alpha)*clamp(torusI*0.4*dt,0.0,1.0);
+
+      // Moving wisps: bright knots that form near the inner torus edge
+      // and stream outward at a real, documented ~0.5c, fading as they
+      // go -- a pure function of (looping) time, no simulation state.
+      for(int wi=0; wi<N_WISPS; wi++){
+        float fi=float(wi);
+        float phase = fract(uTime*0.028 + fi/float(N_WISPS));
+        float wispRad = mix(TORUS_R*0.55, TORUS_R*1.5, phase);
+        float wispAngle = fi*2.399963; // golden-angle-ish spread
+        vec3 wispPos = (cos(wispAngle)*basisU + sin(wispAngle)*basisV)*wispRad;
+        float distW2 = dot(pos-wispPos, pos-wispPos);
+        if(distW2 < 4.0){
+          float wispGlow = exp(-distW2*1.3)*(1.0-phase);
+          accCol += (1.0-alpha)*vec3(0.65,0.8,1.05)*wispGlow*dt*0.35;
+          alpha  += (1.0-alpha)*clamp(wispGlow*0.45*dt,0.0,1.0);
+        }
+      }
+    }
+
+    // Asymmetric bipolar jets along the (fixed) spin axis -- real Crab
+    // jets wiggle/kink over time (Chandra time-lapse) rather than
+    // standing straight, and are NOT mirror-symmetric (one is brighter).
+    float kink = 0.05*sin(torusH*0.15 + satTime(uTime,15.0)*1.1);
+    vec3 kinkedAxis = normalize(SPIN_AXIS + kink*basisU);
+    float cosJet = dot(normalize(pos), kinkedAxis);
+    float jetFall = exp(-abs(torusH)*0.09);
+    float jetNorth = smoothstep(0.978,0.999, cosJet) * jetFall;
+    float jetSouth = smoothstep(0.978,0.999,-cosJet) * jetFall * 0.32; // dimmer jet, real asymmetry
+    float jetI = (jetNorth+jetSouth) * smoothstep(R_OBJECT*1.3, R_OBJECT*2.2, r);
+    accCol += (1.0-alpha)*PWN_COLOR*jetI*dt*0.18;
+    alpha  += (1.0-alpha)*clamp(jetI*0.4*dt,0.0,1.0);
+
+    // NOTE: no persistent magnetic-axis beam cone here anymore -- a
+    // pulsar's magnetic dipole beam is never actually imaged as a visible
+    // cone (the star is an unresolved point source); what's actually
+    // observed is a periodic brightness pulse. That's rendered once, after
+    // the march loop, as a flash on the stellar surface itself (see the
+    // absorbed branch below) rather than as a second geometric structure
+    // competing with the real torus+jets above.
+
+    pos=nPos; dir=nDir; acc=nAcc;
+  }
+
+  vec3 col;
+  if(absorbed){
+    // Neutron star has a real surface, not a horizon -- shade it, don't
+    // flatten to black (the scaffold's default is for true horizons only).
+    vec3 n = normalize(pos);
+    float mu = clamp(dot(n, normalize(-dir)), 0.0, 1.0);
+    float limb = mix(0.6, 1.0, mu);              // limb darkening -- gentler
+                                                  // than before so the limb
+                                                  // stays legible instead of
+                                                  // crushing toward black
+    vec3 axis = magAxis(uTime, SPIN_AXIS, basisU, basisV);
+    float polar = smoothstep(0.90, 1.0, abs(dot(n,axis))); // hot polar cap,
+                                                  // where particle bombardment
+                                                  // along field lines heats
+                                                  // the surface -- ties the
+                                                  // surface visual to the
+                                                  // same axis driving the
+                                                  // beams above
+    float drift = satTime(uTime,8.0)*0.04;       // bounded drift (pitfalls.md #7)
+    float granBig  = triGran(n, 3.0, drift*0.5);  // broad thermal mottling
+    float granFine = triGran(n, 10.0, drift);     // finer crust texture
+    float gran = mix(granBig, granFine, 0.35);
+    // ~10^6 K surface: color has saturated near the blue end of the
+    // blackbody ramp (phenomena-physics.md universal note) -- "hotter"
+    // reads mostly as brightness/overexposure here, not further hue shift.
+    float temperature = 1.32 + polar*0.2 + (gran-0.5)*0.2;
+    // White->blue is a naturally low-contrast band of the ramp -- hue
+    // alone won't read as texture. Real granulation contrast is a
+    // brightness variation (hot upwelling cells vs. cooler lanes), so
+    // gran also modulates intensity directly, on top of the hue shift.
+    float mottle = mix(0.55, 1.35, gran);
+    vec3 surf = blackbody(temperature) * limb * (1.0+polar*1.5) * mottle;
+
+    // Exposure kept low enough that the bulk of the (textured, limb-shaded)
+    // surface sits in ACES's linear region rather than its clipped shoulder
+    // -- shader-pitfalls.md #11: overexposing a broad textured surface
+    // doesn't read as "bright," it reads as flat white with the texture
+    // hidden. Only the polar hot caps are meant to blow out; the extra
+    // polar brightness above already pushes those into the shoulder on
+    // their own, so a big blanket multiplier isn't needed here.
+    col = surf*1.55;
+
+    // Grazing-angle glow: at r_s/R=0.45 the star sits close enough to its
+    // own photon sphere (R=1.5) that grazing null geodesics still bend
+    // noticeably, brightening the apparent limb rather than just darkening
+    // it (unlike a normal star's atmosphere-driven limb darkening). Adds a
+    // soft cool rim so the silhouette doesn't read as a flat, uniformly-lit
+    // disc.
+    float rim = pow(1.0-mu, 4.0);
+    col += rim*vec3(0.45,0.62,1.0)*0.55;
+
+    // The real lighthouse pulse: a pulsar is an unresolved point source,
+    // so what's actually observed is a periodic brightness modulation as
+    // the magnetic pole sweeps across the line of sight -- not a visible
+    // beam shape. Computed once per pixel (not per march step, unlike the
+    // old cone), so this is cheaper too. abs() gives both poles per
+    // revolution, matching the real double-pulse-per-period signature.
+    float pulsePhase = abs(dot(axis, normalize(uCam)));
+    float pulse = pow(clamp(pulsePhase,0.0,1.0), 40.0); // narrow -- a real beam solid angle
+    col *= 1.0 + pulse*2.4;
+  } else {
+    col=accCol + (1.0-alpha)*background(dir);
+  }
+
+  vec3 x=col*0.85;
+  col=clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);
+  col=pow(col,vec3(0.4545));
+
+  vec2 q=gl_FragCoord.xy/uRes;
+  col*=0.55+0.45*pow(16.0*q.x*q.y*(1.0-q.x)*(1.0-q.y),0.18);
+
+  float dither=(h21(gl_FragCoord.xy+fract(uTime*97.0))-0.5)/255.0*1.4;
+  col+=dither;
+
+  gl_FragColor=vec4(col,1.0);
+}`;
+
+const VERT = `attribute vec2 p; void main(){ gl_Position=vec4(p,0.0,1.0); }`;
+const FRAG_SRC = (derivExt ? "#extension GL_OES_standard_derivatives : enable\n#define HAS_DERIV\n" : "") + FRAG;
+
+function compile(type,src){
+  const s=gl.createShader(type); gl.shaderSource(s,src); gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)){ console.error(gl.getShaderInfoLog(s)); fail(); throw new Error("shader"); }
+  return s;
+}
+const prog=gl.createProgram();
+gl.attachShader(prog,compile(gl.VERTEX_SHADER,VERT));
+gl.attachShader(prog,compile(gl.FRAGMENT_SHADER,FRAG_SRC));
+gl.linkProgram(prog);
+if(!gl.getProgramParameter(prog,gl.LINK_STATUS)){ fail(); throw new Error("link"); }
+gl.useProgram(prog);
+
+const buf=gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+const loc=gl.getAttribLocation(prog,"p");
+gl.enableVertexAttribArray(loc);
+gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+
+const U={};
+["uRes","uTime","uCam","uRight","uUp","uFwd","uTan","uMaxSteps","uSpinRate"].forEach(n=>U[n]=gl.getUniformLocation(prog,n));
+let spinRate=2.4;
+document.getElementById("spin").addEventListener("input",e=>spinRate=+e.target.value);
+
+const QUAL=[{steps:160,scale:0.6},{steps:300,scale:0.8},{steps:480,scale:1.0}];
+// Default distance pulled way back from the generic build's 9.0 -- the
+// torus (TORUS_R=20 in the shader) needs real room in frame. Scroll in to
+// see the stellar surface detail up close.
+let state={q:1,az:0.5,el:0.3,dist:50.0,tan:Math.tan(0.5*48*Math.PI/180)};
+let W=1,H=1,dpr=Math.min(window.devicePixelRatio||1,2);
+
+function resize(){
+  const s=QUAL[state.q].scale;
+  W=Math.max(2,Math.floor(window.innerWidth*dpr*s));
+  H=Math.max(2,Math.floor(window.innerHeight*dpr*s));
+  canvas.width=W; canvas.height=H;
+  canvas.style.width=window.innerWidth+"px"; canvas.style.height=window.innerHeight+"px";
+  gl.viewport(0,0,W,H);
+}
+window.addEventListener("resize",resize);
+
+function camBasis(){
+  const cy=Math.cos(state.el),sy=Math.sin(state.el),cx=Math.cos(state.az),sx=Math.sin(state.az);
+  const pos=[state.dist*cy*cx,state.dist*sy,state.dist*cy*sx];
+  let fx=-pos[0],fy=-pos[1],fz=-pos[2]; const fl=Math.hypot(fx,fy,fz); fx/=fl;fy/=fl;fz/=fl;
+  let rx=-fz,ry=0,rz=fx; const rl=Math.hypot(rx,ry,rz)||1; rx/=rl;rz/=rl;
+  const ux=ry*fz-rz*fy,uy=rz*fx-rx*fz,uz=rx*fy-ry*fx;
+  return {pos,fwd:[fx,fy,fz],right:[rx,ry,rz],up:[ux,uy,uz]};
+}
+
+let drag=false,lx=0,ly=0,lastInput=performance.now();
+function down(x,y){drag=true;lx=x;ly=y;canvas.classList.add("drag");lastInput=performance.now();}
+function move(x,y){ if(!drag)return; state.az+=(x-lx)*0.005; state.el+=(y-ly)*0.005;
+  state.el=Math.max(-1.45,Math.min(1.45,state.el)); lx=x;ly=y;lastInput=performance.now(); }
+function up(){drag=false;canvas.classList.remove("drag");}
+canvas.addEventListener("mousedown",e=>down(e.clientX,e.clientY));
+window.addEventListener("mousemove",e=>move(e.clientX,e.clientY));
+window.addEventListener("mouseup",up);
+canvas.addEventListener("touchstart",e=>{const t=e.touches[0];down(t.clientX,t.clientY);},{passive:true});
+canvas.addEventListener("touchmove",e=>{const t=e.touches[0];move(t.clientX,t.clientY);e.preventDefault();},{passive:false});
+canvas.addEventListener("touchend",up);
+canvas.addEventListener("wheel",e=>{ state.dist=Math.max(3.5,Math.min(130,state.dist*(1+Math.sign(e.deltaY)*0.08)));
+  lastInput=performance.now(); e.preventDefault(); },{passive:false});
+
+document.getElementById("quality").addEventListener("click",e=>{
+  const b=e.target.closest("button"); if(!b)return;
+  state.q=+b.dataset.q;
+  [...document.getElementById("quality").children].forEach(x=>x.setAttribute("aria-pressed",x===b?"true":"false"));
+  resize();
+});
+
+let t0=performance.now();
+resize();
+function frame(now){
+  const dt=(now-t0)/1000; t0=now;
+  if((now-lastInput)>2500) state.az+=dt*0.12;
+  const b=camBasis();
+  gl.uniform2f(U.uRes,W,H);
+  gl.uniform1f(U.uTime,now*0.001);
+  gl.uniform3fv(U.uCam,b.pos);
+  gl.uniform3fv(U.uRight,b.right);
+  gl.uniform3fv(U.uUp,b.up);
+  gl.uniform3fv(U.uFwd,b.fwd);
+  gl.uniform1f(U.uTan,state.tan);
+  gl.uniform1i(U.uMaxSteps,QUAL[state.q].steps);
+  gl.uniform1f(U.uSpinRate,spinRate);
+  gl.drawArrays(gl.TRIANGLES,0,3);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
